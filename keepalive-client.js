@@ -8,6 +8,10 @@ const DEFAULT_PORT = 18990;
 // Turning Chrome on waits for the browser to come up; a check waits for the page.
 const REQUEST_TIMEOUT_MS = 90 * 1000;
 const RETRY_MS = 3000;
+// A half-open socket never emits close: the peer is already gone and this side
+// only reads. Ping, and treat a stretch with no pong and no state as dead.
+const PING_MS = 10 * 1000;
+const STALE_MS = 25 * 1000;
 
 function normalizeServerUrl(input) {
   let raw = String(input || '').trim();
@@ -40,12 +44,16 @@ function describeNetworkError(err) {
  * own and pushes every state change.
  */
 class KeepaliveClient extends EventEmitter {
-  constructor() {
+  constructor(options = {}) {
     super();
     this.baseUrl = '';
     this.ws = null;
     this.watching = false;
     this.retryTimer = null;
+    this.probeTimer = null;
+    this.pingMs = positiveMs(options.pingMs, PING_MS);
+    this.staleMs = positiveMs(options.staleMs, STALE_MS);
+    this.retryMs = positiveMs(options.retryMs, RETRY_MS);
     this.link = { state: 'idle', error: '' };
   }
 
@@ -128,7 +136,9 @@ class KeepaliveClient extends EventEmitter {
     });
     this.ws = ws;
     ws.on('open', () => {
-      if (this.ws === ws) this.setLink('connected', '');
+      if (this.ws !== ws) return;
+      this.setLink('connected', '');
+      this.armProbe(ws);
     });
     ws.on('message', (raw) => {
       if (this.ws !== ws) return;
@@ -153,13 +163,46 @@ class KeepaliveClient extends EventEmitter {
       this.ws = null;
       if (!this.watching) return;
       this.setLink('offline', failure || '和保活服务的连接断了，正在重连');
-      this.retryTimer = setTimeout(() => this.openSocket(), RETRY_MS);
+      this.retryTimer = setTimeout(() => this.openSocket(), this.retryMs);
     });
+  }
+
+  armProbe(ws) {
+    let lastSeen = Date.now();
+    const seen = () => { lastSeen = Date.now(); };
+    ws.on('message', seen);
+    ws.on('pong', seen);
+    this.clearProbe();
+    const timer = setInterval(() => {
+      if (this.ws !== ws) {
+        clearInterval(timer);
+        return;
+      }
+      if (Date.now() - lastSeen >= this.staleMs) {
+        clearInterval(timer);
+        if (this.probeTimer === timer) this.probeTimer = null;
+        ws.terminate();
+        return;
+      }
+      if (ws.readyState === WebSocket.OPEN) ws.ping();
+    }, this.pingMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    this.probeTimer = timer;
+    ws.once('close', () => {
+      clearInterval(timer);
+      if (this.probeTimer === timer) this.probeTimer = null;
+    });
+  }
+
+  clearProbe() {
+    clearInterval(this.probeTimer);
+    this.probeTimer = null;
   }
 
   dropSocket() {
     clearTimeout(this.retryTimer);
     this.retryTimer = null;
+    this.clearProbe();
     const ws = this.ws;
     this.ws = null;
     if (ws) {
@@ -170,6 +213,11 @@ class KeepaliveClient extends EventEmitter {
       }
     }
   }
+}
+
+function positiveMs(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
 module.exports = { KeepaliveClient, normalizeServerUrl, DEFAULT_PORT };
