@@ -2738,7 +2738,7 @@ body.drag-over .composer-pending {
 .settings-modal[hidden] { display: none; }
 .settings-panel {
   width: min(520px, calc(100vw - 48px));
-  height: min(720px, calc(88vh - 48px));
+  max-height: min(720px, calc(88vh - 48px));
   background: #fff;
   border-radius: 14px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
@@ -2798,7 +2798,7 @@ body.drag-over .composer-pending {
   flex: 1 1 auto;
   min-height: 0;
   padding: 14px 18px 8px;
-  overflow-y: hidden;
+  overflow-y: auto;
 }
 .settings-tab-panel {
   display: none;
@@ -2864,6 +2864,48 @@ body.drag-over .composer-pending {
   display: flex;
   gap: 8px;
   align-items: center;
+}
+.settings-shortcut-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  min-height: 22px;
+}
+.settings-shortcut-label {
+  margin-bottom: 0;
+  align-items: center;
+  cursor: default;
+  flex: 0 0 auto;
+}
+.settings-shortcut-label input { margin-top: 0; }
+.settings-shortcut-ghost {
+  visibility: hidden;
+  pointer-events: none;
+}
+.settings-shortcut-capture.settings-input {
+  flex: 0 0 auto;
+  width: auto;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 20px;
+  text-align: center;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.settings-shortcut-note {
+  flex: 0 0 auto;
+  margin-left: 0;
+  font-size: 11px;
+  line-height: 22px;
+  color: #9a9a9a;
+  white-space: nowrap;
+}
+.settings-shortcut-capture.is-capturing {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .settings-token-row .settings-input { flex: 1; }
 .settings-field.is-tokenless .settings-label { opacity: 0.45; }
@@ -2978,6 +3020,12 @@ body.drag-over .composer-pending {
   align-items: center;
 }
 .settings-sound-row .settings-check input { margin-top: 0; }
+.settings-shortcut-row .settings-shortcut-label {
+  margin-bottom: 0;
+  align-items: center;
+  cursor: default;
+}
+.settings-shortcut-row .settings-shortcut-label input { margin-top: 0; }
 .settings-sound-select {
   width: 168px;
   flex: 0 0 168px;
@@ -3075,6 +3123,20 @@ body.drag-over .composer-pending {
   opacity: 0.45;
   cursor: not-allowed;
   background: #f2f2f2;
+}
+.settings-shortcut-row .settings-shortcut-reset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  appearance: none;
+  flex: 0 0 auto;
+  height: 22px;
+  margin: 0;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1;
 }
 .settings-inline-btn {
   padding: 8px 10px;

@@ -79,6 +79,9 @@ const settingsConciseMessages = document.getElementById('settings-concise-messag
 const settingsMessageSound = document.getElementById('settings-message-sound');
 const settingsMessageSoundSelect = document.getElementById('settings-message-sound-id');
 const settingsSoundPreviewBtn = document.getElementById('settings-sound-preview');
+const settingsSendShortcutBtn = document.getElementById('settings-send-shortcut');
+const settingsSendShortcutResetBtn = document.getElementById('settings-send-shortcut-reset');
+const settingsSendShortcutNote = document.getElementById('settings-send-shortcut-note');
 if (settingsMessageSound) {
   settingsMessageSound.addEventListener('change', syncMessageSoundSelectEnabled);
 }
@@ -95,6 +98,10 @@ const MESSAGE_SOUNDS = [
 let messageSoundEnabled = false;
 let messageSoundId = MESSAGE_SOUNDS[0].id;
 let conciseMessages = true;
+let sendShortcut = 'Enter';
+let draftSendShortcut = 'Enter';
+let sendShortcutCapturing = false;
+const SEND_SHORTCUT_NOTE = '默认：回车=发送；改变后，回车=换行';
 const soundedRunIds = new Map();
 const forwardModal = document.getElementById('forward-modal');
 const forwardAgentsListEl = document.getElementById('forward-agents-list');
@@ -137,8 +144,10 @@ const settingsSttResultEl = document.getElementById('settings-stt-result');
 const settingsSttUninstallBtn = document.getElementById('settings-stt-uninstall-btn');
 const settingsSttUninstallBarEl = document.getElementById('settings-stt-uninstall-bar');
 const settingsTabGatewayBtn = document.getElementById('settings-tab-gateway');
+const settingsTabAppBtn = document.getElementById('settings-tab-app');
 const settingsTabSttBtn = document.getElementById('settings-tab-stt');
 const settingsPanelGatewayEl = document.getElementById('settings-panel-gateway');
+const settingsPanelAppEl = document.getElementById('settings-panel-app');
 const settingsPanelSttEl = document.getElementById('settings-panel-stt');
 const sttRecordingOverlay = document.getElementById('stt-recording-overlay');
 const sttRecordingWaveCanvas = document.getElementById('stt-recording-wave');
@@ -352,6 +361,7 @@ function ensureChatTimeline() {
       }, 400);
     },
     onToolRunning: () => setStatus('工具运行中…', 'pending'),
+    shouldDropAbortedText: (runId, text) => abortedAssistantShouldDrop(runId, text),
   });
   return chatTimeline;
 }
@@ -1152,10 +1162,81 @@ function upgradeDeferredMarkdown(epoch) {
   requestAnimationFrame(() => upgradeDeferredMarkdown(epoch));
 }
 
+let abortEchoRunId = null;
+
+function plainBubbleText(msg) {
+  if (!msg) return '';
+  const raw = msg.who === 'me' ? (getUserMessageDisplayText(msg) || msg.text) : msg.text;
+  return normalizeUserMessagePlainText(raw);
+}
+
+function isUnconfirmedUserSend(msg) {
+  return msg?.who === 'me' && msg.pendingSend === true && !msg.serverId;
+}
+
+// 停止时本地刚发出的气泡和网关补上的同一条会叠在一起。这里只拿掉这一次多出来的，已落库的两条相同消息不动。
+function removeStopTimeDuplicate(runId) {
+  let latestUserIndex = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.who === 'me') {
+      latestUserIndex = i;
+      break;
+    }
+  }
+  if (latestUserIndex < 0) return;
+  const latest = messages[latestUserIndex];
+  const latestText = plainBubbleText(latest);
+  const drop = new Set();
+
+  const assistantEcho = (msg) => {
+    if (!msg || msg.who !== 'them' || isToolTimelineMessage(msg)) return false;
+    if (runId != null && msg.runId != null && !runIdsMatch(msg.runId, runId)) return false;
+    const text = plainBubbleText(msg);
+    return !text || (Boolean(latestText) && text === latestText);
+  };
+
+  for (let i = messages.length - 1; i > latestUserIndex; i -= 1) {
+    const msg = messages[i];
+    if (msg?.who === 'me' && latestText && plainBubbleText(msg) === latestText) {
+      if (isUnconfirmedUserSend(msg) || isUnconfirmedUserSend(latest)) {
+        drop.add(isUnconfirmedUserSend(latest) && !isUnconfirmedUserSend(msg) ? latestUserIndex : i);
+      }
+      continue;
+    }
+    if (runId != null && assistantEcho(msg)) drop.add(i);
+  }
+
+  if (latestText) {
+    for (let i = latestUserIndex - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (!msg || isToolTimelineMessage(msg)) continue;
+      if (msg.who === 'them') {
+        if (runId != null && assistantEcho(msg)) {
+          drop.add(i);
+          continue;
+        }
+        if (plainBubbleText(msg) && plainBubbleText(msg) !== latestText) break;
+        continue;
+      }
+      if (msg.who !== 'me') continue;
+      if (plainBubbleText(msg) !== latestText) break;
+      if (isUnconfirmedUserSend(msg) || isUnconfirmedUserSend(latest)) {
+        drop.add(isUnconfirmedUserSend(latest) && !isUnconfirmedUserSend(msg) ? latestUserIndex : i);
+      }
+      break;
+    }
+  }
+
+  if (!drop.size) return;
+  const indexes = [...drop].sort((a, b) => b - a);
+  for (const index of indexes) messages.splice(index, 1);
+}
+
 function render(options = {}) {
   renderDraftCapsule();
   if (window.MeetingView?.isVisible?.()) return;
   if (!messagesEl) return;
+  if (!busy || abortEchoRunId != null) removeStopTimeDuplicate(abortEchoRunId);
   const prevScrollTop = messagesEl.scrollTop;
   const wasPinned = isMessageListPinned(messagesEl);
   const wasNearBottom = isMessageListNearBottom(messagesEl);
@@ -3246,8 +3327,28 @@ function orderHistoryByTime(list) {
   return pending.concat(timed.map((item) => item.msg), streaming);
 }
 
+function dropSettledPendingUserEchoes(list) {
+  if (!Array.isArray(list) || list.length < 2) return list;
+  return list.filter((msg, index) => {
+    if (msg?.who !== 'me' || msg.pendingSend !== true || msg.serverId) return true;
+    return !list.some((other, otherIndex) => (
+      otherIndex !== index
+      && other?.who === 'me'
+      && other.serverId
+      && pendingUserMatchesIncoming(msg, other)
+      && (
+        msg.sentAtMs == null
+        || other.sentAtMs == null
+        || Math.abs(Number(msg.sentAtMs) - Number(other.sentAtMs)) < 120000
+      )
+    ));
+  });
+}
+
 function finalizeHistoryMessages(list) {
-  const cleaned = (Array.isArray(list) ? list : []).filter((msg) => !isExecCompletionNoticeText(msg?.text));
+  const cleaned = dropSettledPendingUserEchoes(
+    (Array.isArray(list) ? list : []).filter((msg) => !isExecCompletionNoticeText(msg?.text)),
+  );
   // 一次送达一个气泡。相邻的助手消息各自保留，不把多次 cron / 多次回复合成一条。
   const deduped = collapseAssistantPrefixes(dedupeAssistantMessages(
     dedupeAdjacentUserMessages(dedupeForwardUserMessages(cleaned)),
@@ -3565,6 +3666,38 @@ function reattachInFlightStreaming(merged, inflightPrior) {
 }
 
 /** 最新一页里编号没见过的行补上。不拿这一页替换整本。 */
+function pendingUserMatchesIncoming(local, incoming) {
+  if (!local || !incoming || local.who !== 'me' || incoming.who !== 'me') return false;
+  if (local.serverId || local.pendingSend !== true) return false;
+  if (historyForwardFingerprintsMatch(local, incoming)) return true;
+  if (userMessageTextsMatch(local.text, incoming.text)) return true;
+  const localPlain = normalizeUserMessagePlainText(local.text);
+  const serverPlain = normalizeUserMessagePlainText(incoming.text);
+  if (!localPlain && isAttachmentPlaceholder(serverPlain) && (
+    (Array.isArray(local.images) && local.images.length > 0)
+    || (Array.isArray(local.files) && local.files.length > 0)
+  )) return true;
+  return false;
+}
+
+function claimPendingUserForServerMessage(base, incoming) {
+  let best = -1;
+  let bestScore = Infinity;
+  for (let index = 0; index < base.length; index += 1) {
+    const local = base[index];
+    if (!pendingUserMatchesIncoming(local, incoming)) continue;
+    const score = local.sentAtMs != null && incoming.sentAtMs != null
+      ? Math.abs(Number(local.sentAtMs) - Number(incoming.sentAtMs))
+      : 0;
+    if (score < bestScore || (score === bestScore && index > best)) {
+      bestScore = score;
+      best = index;
+    }
+  }
+  return best;
+}
+
+/** 刚发出的气泡还没有编号。停止后历史补页会按编号再追加一条，时间戳又经常对不上。 */
 function absorbServerMessages(localMessages, serverMessages) {
   const base = Array.isArray(localMessages) ? localMessages.map((message) => ({ ...message })) : [];
   const have = new Set(base.map((message) => message.serverId).filter(Boolean));
@@ -3572,7 +3705,23 @@ function absorbServerMessages(localMessages, serverMessages) {
     message?.serverId && !have.has(message.serverId)
   ));
   if (!added.length) return finalizeHistoryMessages(base);
-  return finalizeHistoryMessages(base.concat(added));
+  const extra = [];
+  for (const incoming of added) {
+    const claim = incoming?.who === 'me' ? claimPendingUserForServerMessage(base, incoming) : -1;
+    if (claim >= 0) {
+      const local = base[claim];
+      local.serverId = incoming.serverId;
+      local.pendingSend = false;
+      if (incoming.sentAtMs != null) local.sentAtMs = incoming.sentAtMs;
+      if (incoming.sentTime) local.sentTime = incoming.sentTime;
+      if (incoming.time) local.time = incoming.time;
+      have.add(incoming.serverId);
+      continue;
+    }
+    extra.push(incoming);
+  }
+  if (!extra.length) return finalizeHistoryMessages(base);
+  return finalizeHistoryMessages(base.concat(extra));
 }
 
 function storedMessageIdentity(msg) {
@@ -7002,28 +7151,57 @@ window.addEventListener('resize', () => {
   if (runActivityExpanded) syncRunActivityPanelHeight();
 });
 
+function abortedAssistantShouldDrop(runId, text) {
+  if (isStreamingPlaceholderText(text)) return true;
+  const assistantText = normalizeUserMessagePlainText(text);
+  if (!assistantText) return true;
+  let user = null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message.who === 'them' && runId != null && runIdsMatch(message.runId, runId)) continue;
+    if (message.who === 'me') {
+      user = message;
+      break;
+    }
+  }
+  if (!user) return false;
+  const userText = normalizeUserMessagePlainText(getUserMessageDisplayText(user) || user.text);
+  return Boolean(userText && userText === assistantText);
+}
+
 async function abortRun() {
   if (!busy) return;
   userAborted = true;
   stopStreamHistoryPoll();
   const staleRunId = activeRunId;
+  abortEchoRunId = staleRunId;
   clearPendingOutbound();
   const target = staleRunId != null
     ? messages.find((m) => m.who === 'them' && Number(m.runId) === Number(staleRunId))
     : null;
   if (target) {
-    target.streaming = false;
+    if (abortedAssistantShouldDrop(staleRunId, target.text)) {
+      const idx = messages.indexOf(target);
+      if (idx >= 0) messages.splice(idx, 1);
+    } else {
+      target.streaming = false;
+    }
   }
   setBusy(false);
   activeRunId = null;
-  render();
   try {
-    await window.qizi.abortChat();
-  } catch (e) { /* ignore */ }
-  try {
-    await syncHistoryFromGateway();
-  } catch (e) { /* ignore */ }
-  userAborted = false;
+    render();
+    try {
+      await window.qizi.abortChat();
+    } catch (e) { /* ignore */ }
+    try {
+      await syncHistoryFromGateway();
+    } catch (e) { /* ignore */ }
+    render();
+  } finally {
+    abortEchoRunId = null;
+    userAborted = false;
+  }
 }
 
 
@@ -7934,8 +8112,7 @@ inputEl.addEventListener('keydown', (e) => {
     }
     return;
   }
-  if (e.key === 'Enter' && !e.shiftKey) {
-    if (e.isComposing || e.keyCode === 229) return;
+  if (isComposerSendShortcut(e)) {
     e.preventDefault();
     if (multiSelectMode) return;
     if (shouldApplyCommandPopupSelection() && selectActiveCommandPopupItem()) return;
@@ -8428,6 +8605,7 @@ inputEl.addEventListener('paste', async (e) => {
       const snapshot = await window.qizi.getSettings();
       applyMessageSoundSettings(snapshot);
       conciseMessages = snapshot?.conciseMessages !== false;
+      applySendShortcut(snapshot?.sendShortcut);
     }
     if (window.qizi.getDebugMode) {
       const debugInfo = await window.qizi.getDebugMode();
@@ -9335,15 +9513,118 @@ async function uninstallSttFromSettings() {
   if (settingsSttUninstallBtn) settingsSttUninstallBtn.disabled = false;
 }
 
+function parseSendShortcut(value) {
+  const parts = String(value || 'Enter').split('+').map((part) => part.trim()).filter(Boolean);
+  const key = parts[parts.length - 1] || 'Enter';
+  const mods = new Set(parts.slice(0, -1));
+  return {
+    key: key.toLowerCase() === 'enter' ? 'Enter' : key,
+    meta: mods.has('Meta'),
+    ctrl: mods.has('Ctrl'),
+    alt: mods.has('Alt'),
+    shift: mods.has('Shift'),
+  };
+}
+
+function formatSendShortcut(value) {
+  const spec = parseSendShortcut(value);
+  const mods = [];
+  if (spec.meta) mods.push('⌘');
+  if (spec.ctrl) mods.push('Ctrl');
+  if (spec.alt) mods.push('⌥');
+  if (spec.shift) mods.push('Shift');
+  const key = spec.key === 'Enter' ? '回车' : spec.key;
+  return [...mods, key].join(' + ');
+}
+
+function applySendShortcut(value) {
+  const spec = parseSendShortcut(value);
+  const mods = [];
+  if (spec.meta) mods.push('Meta');
+  if (spec.ctrl) mods.push('Ctrl');
+  if (spec.alt) mods.push('Alt');
+  if (spec.shift) mods.push('Shift');
+  sendShortcut = [...mods, spec.key].join('+');
+}
+
+function sendShortcutFromEvent(event) {
+  let key = '';
+  if (event.key === 'Enter' || event.code === 'Enter' || event.code === 'NumpadEnter') key = 'Enter';
+  else if (/^Key[A-Z]$/.test(event.code)) key = event.code.slice(3);
+  else if (/^Digit[0-9]$/.test(event.code)) key = event.code.slice(5);
+  else if (/^F([1-9]|1[0-2])$/.test(event.key)) key = event.key;
+  else return null;
+  if (key !== 'Enter' && !event.metaKey && !event.ctrlKey && !event.altKey) return null;
+  const mods = [];
+  if (event.metaKey) mods.push('Meta');
+  if (event.ctrlKey) mods.push('Ctrl');
+  if (event.altKey) mods.push('Alt');
+  if (event.shiftKey) mods.push('Shift');
+  return [...mods, key].join('+');
+}
+
+function isComposerSendShortcut(event) {
+  if (!event || event.isComposing || event.keyCode === 229 || event.repeat) return false;
+  const spec = parseSendShortcut(sendShortcut);
+  if (Boolean(event.metaKey) !== spec.meta) return false;
+  if (Boolean(event.ctrlKey) !== spec.ctrl) return false;
+  if (Boolean(event.altKey) !== spec.alt) return false;
+  if (Boolean(event.shiftKey) !== spec.shift) return false;
+  if (spec.key === 'Enter') {
+    return event.key === 'Enter' || event.code === 'Enter' || event.code === 'NumpadEnter';
+  }
+  if (/^[A-Z]$/.test(spec.key)) return event.code === `Key${spec.key}`;
+  if (/^[0-9]$/.test(spec.key)) return event.code === `Digit${spec.key}` || event.code === `Numpad${spec.key}`;
+  return event.key === spec.key;
+}
+
+function paintSendShortcutButton() {
+  if (!settingsSendShortcutBtn) return;
+  settingsSendShortcutBtn.textContent = sendShortcutCapturing ? '请按下快捷键' : formatSendShortcut(draftSendShortcut);
+  settingsSendShortcutBtn.classList.toggle('is-capturing', sendShortcutCapturing);
+}
+
+function stopSendShortcutCapture() {
+  sendShortcutCapturing = false;
+  paintSendShortcutButton();
+  if (settingsSendShortcutNote) settingsSendShortcutNote.textContent = SEND_SHORTCUT_NOTE;
+}
+
+function onSendShortcutCaptureKey(event) {
+  if (!sendShortcutCapturing) return;
+  if (!settingsModal || settingsModal.hidden) {
+    stopSendShortcutCapture();
+    return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  if (event.key === 'Escape') {
+    stopSendShortcutCapture();
+    return;
+  }
+  if (event.key === 'Shift' || event.key === 'Control' || event.key === 'Alt' || event.key === 'Meta') return;
+  const next = sendShortcutFromEvent(event);
+  if (!next) {
+    if (settingsSendShortcutNote) {
+      settingsSendShortcutNote.textContent = '请带上 Ctrl、⌘ 或 ⌥';
+    }
+    return;
+  }
+  draftSendShortcut = next;
+  stopSendShortcutCapture();
+}
+
 function switchSettingsTab(tabId) {
-  const next = tabId === 'stt' ? 'stt' : 'gateway';
+  const next = tabId === 'stt' || tabId === 'app' ? tabId : 'gateway';
   if (next !== 'stt' && sttRecording && sttRecordingMode === 'test') {
     stopSttRecording();
   }
+  if (next !== 'app') stopSendShortcutCapture();
   activeSettingsTab = next;
 
   const tabs = [
     { id: 'gateway', btn: settingsTabGatewayBtn, panel: settingsPanelGatewayEl },
+    { id: 'app', btn: settingsTabAppBtn, panel: settingsPanelAppEl },
     { id: 'stt', btn: settingsTabSttBtn, panel: settingsPanelSttEl },
   ];
   tabs.forEach(({ id, btn, panel }) => {
@@ -9388,6 +9669,9 @@ async function populateSettingsForm() {
   if (settingsConciseMessages) settingsConciseMessages.checked = snapshot.conciseMessages !== false;
   conciseMessages = snapshot.conciseMessages !== false;
   applyMessageSoundSettings(snapshot);
+  applySendShortcut(snapshot?.sendShortcut);
+  draftSendShortcut = sendShortcut;
+  stopSendShortcutCapture();
   if (settingsMessageSound) settingsMessageSound.checked = messageSoundEnabled;
   if (settingsMessageSoundSelect) settingsMessageSoundSelect.value = messageSoundId;
   syncMessageSoundSelectEnabled();
@@ -9415,6 +9699,7 @@ function clearSttSettingsSession() {
 
 function closeSettingsModal() {
   if (!settingsModal) return;
+  stopSendShortcutCapture();
   stopMessageSoundPreview();
   if (sttRecording && sttRecordingMode === 'test') stopSttRecording();
   clearSttSettingsSession();
@@ -9440,12 +9725,14 @@ async function saveSettingsFromForm() {
       conciseMessages: settingsConciseMessages?.checked !== false,
       messageSoundEnabled: settingsMessageSound?.checked === true,
       messageSoundId: settingsMessageSoundSelect?.value || MESSAGE_SOUNDS[0].id,
+      sendShortcut: draftSendShortcut,
     });
     if (!result?.ok) {
       setSettingsStatus(result?.error || '保存失败', 'error');
       return;
     }
     applyMessageSoundSettings(result.snapshot);
+    applySendShortcut(result.snapshot?.sendShortcut);
     conciseMessages = result.snapshot?.conciseMessages !== false;
     closeSettingsModal();
     lastSyncedHistorySignature = '';
@@ -9915,9 +10202,25 @@ if (settingsTestBtn) settingsTestBtn.addEventListener('click', testSettingsConne
 if (settingsTabGatewayBtn) {
   settingsTabGatewayBtn.addEventListener('click', () => switchSettingsTab('gateway'));
 }
+if (settingsTabAppBtn) {
+  settingsTabAppBtn.addEventListener('click', () => switchSettingsTab('app'));
+}
 if (settingsTabSttBtn) {
   settingsTabSttBtn.addEventListener('click', () => switchSettingsTab('stt'));
 }
+if (settingsSendShortcutBtn) {
+  settingsSendShortcutBtn.addEventListener('click', () => {
+    sendShortcutCapturing = true;
+    paintSendShortcutButton();
+  });
+}
+if (settingsSendShortcutResetBtn) {
+  settingsSendShortcutResetBtn.addEventListener('click', () => {
+    draftSendShortcut = 'Enter';
+    stopSendShortcutCapture();
+  });
+}
+document.addEventListener('keydown', onSendShortcutCaptureKey, true);
 window.addEventListener('resize', syncSettingsTestStatusLayout);
 if (settingsTokenlessInput) {
   settingsTokenlessInput.addEventListener('change', () => {

@@ -336,6 +336,7 @@
       </div>
       <div class="settings-tabs" role="tablist" aria-label="设置分类">
         <button type="button" class="settings-tab is-active" id="settings-tab-gateway" role="tab" aria-selected="true" aria-controls="settings-panel-gateway" data-settings-tab="gateway">Gateway 连接</button>
+        <button type="button" class="settings-tab" id="settings-tab-app" role="tab" aria-selected="false" aria-controls="settings-panel-app" data-settings-tab="app">应用</button>
         <button type="button" class="settings-tab" id="settings-tab-stt" role="tab" aria-selected="false" aria-controls="settings-panel-stt" data-settings-tab="stt">语音识别</button>
       </div>
       <div class="settings-body">
@@ -365,8 +366,18 @@
             <span class="settings-status" id="settings-status" hidden></span>
           </div>
         </section>
+        <section class="settings-section settings-section-muted">
+          <h3 class="settings-section-title">说明</h3>
+          <ul class="settings-tips">
+            <li>WSS/WS 地址需向 Gateway 管理员索取；</li>
+            <li>Tailscale 等无需 Token 的地址可勾选「无需 Token」；</li>
+            <li>首次连接新设备需配对，管理员在 Gateway 批准；</li>
+            <li>Agent、模型可在聊天界面内切换，无需在此配置。</li>
+          </ul>
+        </section>
+        </div>
+        <div class="settings-tab-panel" id="settings-panel-app" role="tabpanel" aria-labelledby="settings-tab-app" data-settings-panel="app" hidden>
         <section class="settings-section">
-          <h3 class="settings-section-title">应用</h3>
           <label class="settings-check">
             <input type="checkbox" id="settings-launch-at-login">
             <span>登录时启动 QiziShell</span>
@@ -399,15 +410,15 @@
               <button type="button" class="settings-sound-preview" id="settings-sound-preview" title="试听三次" aria-label="试听当前提示音"><img src="assets/icons/message-sound.png" alt="" aria-hidden="true"></button>
             </div>
           </div>
-        </section>
-        <section class="settings-section settings-section-muted">
-          <h3 class="settings-section-title">说明</h3>
-          <ul class="settings-tips">
-            <li>WSS/WS 地址需向 Gateway 管理员索取；</li>
-            <li>Tailscale 等无需 Token 的地址可勾选「无需 Token」；</li>
-            <li>首次连接新设备需配对，管理员在 Gateway 批准；</li>
-            <li>Agent、模型可在聊天界面内切换，无需在此配置。</li>
-          </ul>
+          <div class="settings-shortcut-row">
+            <label class="settings-check settings-shortcut-label">
+              <input type="checkbox" class="settings-shortcut-ghost" tabindex="-1" aria-hidden="true" disabled>
+              <span>发送快捷键</span>
+            </label>
+            <button type="button" class="settings-input settings-shortcut-capture" id="settings-send-shortcut" aria-label="发送快捷键">回车</button>
+            <button type="button" class="settings-inline-btn settings-shortcut-reset" id="settings-send-shortcut-reset">恢复默认</button>
+            <span class="settings-shortcut-note" id="settings-send-shortcut-note">默认：回车=发送；改变后，回车=换行</span>
+          </div>
         </section>
         </div>
         <div class="settings-tab-panel" id="settings-panel-stt" role="tabpanel" aria-labelledby="settings-tab-stt" data-settings-panel="stt" hidden>

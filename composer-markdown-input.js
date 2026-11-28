@@ -76,7 +76,8 @@
         },
         onKeyDown(event) {
           if (event.isComposing || event.keyCode === 229) return false;
-          if (event.key !== 'Enter' && event.key !== 'Escape' && event.key !== 'Tab'
+          const chord = event.metaKey || event.ctrlKey || event.altKey;
+          if (!chord && event.key !== 'Enter' && event.key !== 'Escape' && event.key !== 'Tab'
             && event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return false;
           const forwarded = keyboardEvent(event);
           textarea.dispatchEvent(forwarded);

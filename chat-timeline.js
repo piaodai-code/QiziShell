@@ -80,6 +80,7 @@
       onRunDone,
       onToolRunning,
       onTools,
+      shouldDropAbortedText,
     } = options;
 
     const toolState = global.ToolStream?.createState?.() || { byId: new Map(), order: [] };
@@ -392,9 +393,37 @@
       else onRender();
     }
 
+    function dropAbortedAssistant(runId, incoming) {
+      const streaming = findStreaming(runId);
+      if (streaming) {
+        const idx = msgs().indexOf(streaming);
+        if (idx >= 0) msgs().splice(idx, 1);
+        return;
+      }
+      const last = findLastAssistantBubble(runId);
+      if (last && textSame(last.text, incoming)) {
+        const idx = msgs().indexOf(last);
+        if (idx >= 0) msgs().splice(idx, 1);
+      }
+    }
+
     function processDone({ runId, text, error, aborted, replace }) {
       const key = runId != null ? String(runId) : '';
       if (key && finishedRuns.has(key)) return;
+
+      const incomingEarly = typeof text === 'string' ? text : '';
+      if (aborted && typeof shouldDropAbortedText === 'function') {
+        const streaming = findStreaming(runId);
+        const shown = streaming ? streaming.text : incomingEarly;
+        if (shouldDropAbortedText(runId, shown)) {
+          dropAbortedAssistant(runId, shown);
+          removeToolMessages();
+          if (key) finishedRuns.add(key);
+          onRender();
+          if (onRunDone) onRunDone({ runId, text: '', error: null, aborted: true });
+          return;
+        }
+      }
 
       let err = aborted ? (error || '已中止') : error;
       if (err && (String(err).includes('连接断开') || String(err).includes('Gateway'))) {

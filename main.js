@@ -1298,6 +1298,41 @@ async function enrichAgentEntry(client, agent, meta = {}) {
   return entry;
 }
 
+function normalizeSendShortcut(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return 'Enter';
+  const parts = raw.split('+').map((part) => part.trim()).filter(Boolean);
+  if (!parts.length) return 'Enter';
+  const keyRaw = parts[parts.length - 1];
+  let key = '';
+  if (keyRaw.toLowerCase() === 'enter') key = 'Enter';
+  else if (/^[a-z]$/i.test(keyRaw)) key = keyRaw.toUpperCase();
+  else if (/^[0-9]$/.test(keyRaw)) key = keyRaw;
+  else if (/^f([1-9]|1[0-2])$/i.test(keyRaw)) key = keyRaw.toUpperCase();
+  if (!key) return 'Enter';
+  const modMap = {
+    ctrl: 'Ctrl',
+    control: 'Ctrl',
+    alt: 'Alt',
+    option: 'Alt',
+    shift: 'Shift',
+    meta: 'Meta',
+    cmd: 'Meta',
+    command: 'Meta',
+  };
+  const mods = [];
+  for (const part of parts.slice(0, -1)) {
+    const mapped = modMap[part.toLowerCase()];
+    if (!mapped || mods.includes(mapped)) return 'Enter';
+    mods.push(mapped);
+  }
+  if (key !== 'Enter' && !mods.some((mod) => mod === 'Ctrl' || mod === 'Alt' || mod === 'Meta')) {
+    return 'Enter';
+  }
+  const order = ['Meta', 'Ctrl', 'Alt', 'Shift'];
+  return [...order.filter((mod) => mods.includes(mod)), key].join('+');
+}
+
 function loadShellSettings() {
   try {
     const parsed = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
@@ -1309,6 +1344,7 @@ function loadShellSettings() {
       messageSoundEnabled: parsed.messageSoundEnabled === true,
       messageSoundId: normalizeMessageSoundId(parsed.messageSoundId),
       conciseMessages: parsed.conciseMessages !== false,
+      sendShortcut: normalizeSendShortcut(parsed.sendShortcut),
       tokenless: parsed.tokenless === true,
       debugMode: normalizeDebugMode(parsed.debugMode),
     };
@@ -1337,6 +1373,9 @@ function saveShellSettings(next) {
     conciseMessages: next.conciseMessages == null
       ? current.conciseMessages !== false
       : next.conciseMessages !== false,
+    sendShortcut: next.sendShortcut == null
+      ? normalizeSendShortcut(current.sendShortcut)
+      : normalizeSendShortcut(next.sendShortcut),
     tokenless: next.tokenless == null ? current.tokenless === true : next.tokenless === true,
     debugMode: normalizeDebugMode(nextDebugMode),
   };
@@ -1420,6 +1459,7 @@ function getSettingsSnapshot() {
     messageSoundEnabled: shell.messageSoundEnabled === true,
     messageSoundId: normalizeMessageSoundId(shell.messageSoundId),
     conciseMessages: shell.conciseMessages !== false,
+    sendShortcut: normalizeSendShortcut(shell.sendShortcut),
     debugMode: getRuntimeDebugMode(),
     debugModeSource: ENV_DEBUG_MODE ? 'env' : 'settings',
     envOverrides: Boolean(
@@ -6164,6 +6204,7 @@ ipcMain.handle('openclaw:settings:save', (event, payload) => {
       messageSoundEnabled: payload?.messageSoundEnabled === true,
       messageSoundId: payload?.messageSoundId,
       conciseMessages: payload?.conciseMessages !== false,
+      sendShortcut: payload?.sendShortcut,
     });
     restartGatewayAfterSettings();
     return { ok: true, snapshot: getSettingsSnapshot() };
