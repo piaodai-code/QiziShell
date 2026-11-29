@@ -2728,17 +2728,18 @@ body.drag-over .composer-pending {
   inset: 0;
   background: rgba(0, 0, 0, 0.42);
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   z-index: 10001;
-  padding: 24px;
+  /* 顶边按参照高度钉住。换页后面板变高变矮只从下沿伸缩，标签栏不再上下跳。 */
+  padding: max(24px, calc((100vh - 540px) / 2)) 24px 24px;
   animation: img-modal-fade 0.12s ease-out;
   pointer-events: auto;
 }
 .settings-modal[hidden] { display: none; }
 .settings-panel {
   width: min(520px, calc(100vw - 48px));
-  max-height: min(720px, calc(88vh - 48px));
+  max-height: calc(100vh - 24px - max(24px, (100vh - 540px) / 2));
   background: #fff;
   border-radius: 14px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
