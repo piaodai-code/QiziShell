@@ -6709,6 +6709,54 @@ function hideModelPopup() {
   if (wasOpen) releaseComposerPopupFit();
 }
 
+function catalogEntryGroup(entry) {
+  const tags = Array.isArray(entry?.tags) ? entry.tags.map((tag) => String(tag)) : [];
+  if (tags.includes('default')) return { group: 'primary', order: 0 };
+  const fallbackTag = tags.find((tag) => /^fallback(?:#(\d+))?$/.test(tag));
+  if (fallbackTag) {
+    const match = /^fallback(?:#(\d+))?$/.exec(fallbackTag);
+    const order = match?.[1] ? Number(match[1]) : 999;
+    return { group: 'fallback', order };
+  }
+  return { group: 'manual', order: 0 };
+}
+
+function appendModelPopupItem(entry) {
+  const qualified = formatCatalogEntryQualified(entry);
+  if (!qualified || !modelPopup) return;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'model-item' + (qualified === currentModelQualified ? ' active' : '');
+  const unavailable = entry.available === false;
+  if (unavailable) btn.disabled = true;
+
+  const nameRow = document.createElement('span');
+  nameRow.className = 'model-item-name';
+  nameRow.textContent = formatCatalogEntryLabel(entry);
+  if (unavailable) {
+    const tag = document.createElement('span');
+    tag.className = 'model-item-badge';
+    tag.textContent = '未配置';
+    nameRow.appendChild(tag);
+  }
+
+  const meta = document.createElement('span');
+  meta.className = 'model-item-meta';
+  meta.textContent = qualified;
+
+  const body = document.createElement('span');
+  body.className = 'model-item-body';
+  body.appendChild(nameRow);
+  body.appendChild(meta);
+  const mark = document.createElement('span');
+  mark.className = 'model-item-mark';
+  if (qualified === currentModelQualified) mark.innerHTML = permissionCheckSvg();
+  btn.appendChild(body);
+  btn.appendChild(mark);
+  btn.addEventListener('click', () => selectModel(qualified, formatCatalogEntryLabel(entry)));
+  modelPopup.appendChild(btn);
+}
+
 function renderModelPopup(models) {
   if (!modelPopup) return;
   if (!models.length) {
@@ -6717,41 +6765,25 @@ function renderModelPopup(models) {
     return;
   }
   modelPopup.innerHTML = '';
+  const primary = [];
+  const fallbacks = [];
+  const manual = [];
   for (const entry of models) {
-    const qualified = formatCatalogEntryQualified(entry);
-    if (!qualified) continue;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'model-item' + (qualified === currentModelQualified ? ' active' : '');
-    const unavailable = entry.available === false;
-    if (unavailable) btn.disabled = true;
-
-    const nameRow = document.createElement('span');
-    nameRow.className = 'model-item-name';
-    nameRow.textContent = formatCatalogEntryLabel(entry);
-    if (unavailable) {
-      const tag = document.createElement('span');
-      tag.className = 'model-item-badge';
-      tag.textContent = '未配置';
-      nameRow.appendChild(tag);
-    }
-
-    const meta = document.createElement('span');
-    meta.className = 'model-item-meta';
-    meta.textContent = qualified;
-
-    const body = document.createElement('span');
-    body.className = 'model-item-body';
-    body.appendChild(nameRow);
-    body.appendChild(meta);
-    const mark = document.createElement('span');
-    mark.className = 'model-item-mark';
-    if (qualified === currentModelQualified) mark.innerHTML = permissionCheckSvg();
-    btn.appendChild(body);
-    btn.appendChild(mark);
-    btn.addEventListener('click', () => selectModel(qualified, formatCatalogEntryLabel(entry)));
-    modelPopup.appendChild(btn);
+    if (!formatCatalogEntryQualified(entry)) continue;
+    const { group, order } = catalogEntryGroup(entry);
+    const bucket = group === 'primary' ? primary : group === 'fallback' ? fallbacks : manual;
+    bucket.push({ entry, order, index: bucket.length });
   }
+  fallbacks.sort((a, b) => a.order - b.order || a.index - b.index);
+  for (const item of primary) appendModelPopupItem(item.entry);
+  for (const item of fallbacks) appendModelPopupItem(item.entry);
+  if ((primary.length || fallbacks.length) && manual.length) {
+    const rule = document.createElement('div');
+    rule.className = 'model-popup-rule';
+    rule.setAttribute('role', 'separator');
+    modelPopup.appendChild(rule);
+  }
+  for (const item of manual) appendModelPopupItem(item.entry);
   fitComposerPopup(modelPopup);
 }
 

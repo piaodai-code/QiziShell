@@ -1374,6 +1374,12 @@ body.meeting-mode .composer {
   color: var(--meta-text);
 }
 .model-popup-error { color: #c62828; }
+.model-popup-rule {
+  height: 1px;
+  margin: 4px 18px;
+  background: #e4e4e4;
+  pointer-events: none;
+}
 .model-item {
   display: flex;
   flex-direction: row;
