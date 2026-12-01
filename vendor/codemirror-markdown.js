@@ -30300,6 +30300,21 @@ var QiziMarkdownEditor = (() => {
       EditorState.readOnly.of(on === false)
     ];
   }
+  function atVisualEdge(view, range, forward) {
+    const doc2 = view.state.doc;
+    const head = range.head;
+    if (forward ? head >= doc2.length : head <= 0) return true;
+    const line = doc2.lineAt(head);
+    if (forward ? line.number < doc2.lines : line.number > 1) return false;
+    const moved = view.moveVertically(range, forward);
+    if (moved.head === head) return true;
+    const hereSide = forward ? 1 : -1;
+    const here = view.coordsAtPos(head, hereSide) || view.coordsAtPos(head, -hereSide);
+    const there = view.coordsAtPos(moved.head, -hereSide) || view.coordsAtPos(moved.head, hereSide);
+    if (!here || !there) return false;
+    const slack = Math.max(view.defaultLineHeight * 0.5, 4);
+    return forward ? there.top <= here.top + slack : there.top >= here.top - slack;
+  }
   function mount(parent, handlers2 = {}) {
     let applying = false;
     let contentPad = null;
@@ -30436,16 +30451,10 @@ var QiziMarkdownEditor = (() => {
         return Math.ceil(view.contentHeight + contentPad);
       },
       isCaretOnFirstLine() {
-        const head = view.state.selection.main.head;
-        const line = view.state.doc.lineAt(head);
-        if (line.number > 1) return false;
-        return Math.abs(view.lineBlockAt(head).top - view.lineBlockAt(line.from).top) < 2;
+        return atVisualEdge(view, view.state.selection.main, false);
       },
       isCaretOnLastLine() {
-        const head = view.state.selection.main.head;
-        const line = view.state.doc.lineAt(head);
-        if (line.number < view.state.doc.lines) return false;
-        return Math.abs(view.lineBlockAt(head).top - view.lineBlockAt(line.to).top) < 2;
+        return atVisualEdge(view, view.state.selection.main, true);
       },
       hasFocus() {
         return view.hasFocus;
