@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="QiziShell">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <title>QiziShell</title>
+  <link rel="stylesheet" href="phone.css?v=32">
+</head>
+<body>
+  <main class="thread" id="thread"></main>
+  <header class="top">
+    <button type="button" class="push-btn" id="push-btn" hidden>开启提醒</button>
+    <p class="push-note" id="push-note" hidden></p>
+    <button type="button" class="avatar-btn" id="avatar-btn" aria-label="选择 Agent">
+      <span class="avatar" id="avatar"></span>
+    </button>
+  </header>
+  <div class="dock" id="dock">
+  <div class="run-activity" id="run-activity" hidden>
+    <div class="run-activity-bar">
+      <span class="run-activity-main">Working</span>
+      <span class="run-activity-time" id="run-activity-time">0:00</span>
+      <span class="run-activity-line" id="run-activity-line"></span>
+    </div>
+  </div>
+  <div class="pending" id="pending" hidden></div>
+  <form class="composer" id="composer">
+    <button type="button" class="plus" id="plus" aria-label="添加">+</button>
+    <textarea id="input" rows="1" placeholder="输入消息" enterkeyhint="send"></textarea>
+    <button type="submit" class="send" id="send" aria-label="发送" disabled>↑</button>
+  </form>
+  </div>
+  <input type="file" id="pick-image" accept="image/*" hidden>
+  <div class="sheet" id="sheet" hidden>
+    <button type="button" class="sheet-backdrop" id="sheet-backdrop" aria-label="关闭"></button>
+    <div class="sheet-panel" role="listbox" aria-label="选择 Agent">
+      <div id="agent-list"></div>
+    </div>
+  </div>
+  <script src="/dompurify.min.js"></script>
+  <script src="/marked.min.js"></script>
+  <script src="phone.js?v=32"></script>
+</body>
+</html>
