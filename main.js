@@ -6206,6 +6206,9 @@ ipcMain.handle('openclaw:settings:save', (event, payload) => {
       conciseMessages: payload?.conciseMessages !== false,
       sendShortcut: payload?.sendShortcut,
     });
+    pushMaintaining('hermes:send-shortcut', {
+      sendShortcut: getSettingsSnapshot().sendShortcut,
+    });
     restartGatewayAfterSettings();
     return { ok: true, snapshot: getSettingsSnapshot() };
   } catch (err) {
@@ -8099,7 +8102,7 @@ ipcMain.handle('hermes:open', (event) => {
 ipcMain.handle('hermes:boot', async (event) => {
   if (!getAuthorizedMaintainingWindow(event)) return { ok: false, error: 'Forbidden' };
   const snapshot = await getMaintainingSession().ensureConnected();
-  return { ok: true, ...snapshot };
+  return { ok: true, ...snapshot, sendShortcut: getSettingsSnapshot().sendShortcut };
 });
 
 ipcMain.handle('hermes:login', async (event, payload) => {

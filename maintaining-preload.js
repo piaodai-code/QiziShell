@@ -26,6 +26,11 @@ contextBridge.exposeInMainWorld('maintaining', {
     return () => ipcRenderer.removeListener('maintaining:alerts', handler);
   },
   boot: () => ipcRenderer.invoke('hermes:boot'),
+  onSendShortcut: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('hermes:send-shortcut', handler);
+    return () => ipcRenderer.removeListener('hermes:send-shortcut', handler);
+  },
   login: (payload) => ipcRenderer.invoke('hermes:login', payload),
   testConnection: (payload) => ipcRenderer.invoke('hermes:test', payload),
   send: (payload) => ipcRenderer.invoke('hermes:send', payload),

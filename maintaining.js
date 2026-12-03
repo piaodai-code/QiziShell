@@ -51,6 +51,7 @@
   let multiSelectedIndices = new Set();
   let contextMenuIndex = -1;
   let connectionLabel = { text: 'Connecting…', kind: 'pending' };
+  let sendShortcut = 'Enter';
   let statusFlashTimer = null;
   const QUOTE_START = '【引用开始】';
   const QUOTE_END = '【引用结束】';
@@ -420,14 +421,64 @@
     );
   }
 
+  function parseSendShortcut(value) {
+    const parts = String(value || 'Enter').split('+').map((part) => part.trim()).filter(Boolean);
+    const key = parts[parts.length - 1] || 'Enter';
+    const mods = new Set(parts.slice(0, -1));
+    return {
+      key: key.toLowerCase() === 'enter' ? 'Enter' : key,
+      meta: mods.has('Meta'),
+      ctrl: mods.has('Ctrl'),
+      alt: mods.has('Alt'),
+      shift: mods.has('Shift'),
+    };
+  }
+
+  function formatSendShortcut(value) {
+    const spec = parseSendShortcut(value);
+    const mods = [];
+    if (spec.meta) mods.push('⌘');
+    if (spec.ctrl) mods.push('Ctrl');
+    if (spec.alt) mods.push('⌥');
+    if (spec.shift) mods.push('Shift');
+    const key = spec.key === 'Enter' ? '回车' : spec.key;
+    return [...mods, key].join(' + ');
+  }
+
+  function applySendShortcut(value) {
+    const spec = parseSendShortcut(value);
+    const mods = [];
+    if (spec.meta) mods.push('Meta');
+    if (spec.ctrl) mods.push('Ctrl');
+    if (spec.alt) mods.push('Alt');
+    if (spec.shift) mods.push('Shift');
+    sendShortcut = [...mods, spec.key].join('+');
+    syncSendButton();
+  }
+
+  function isComposerSendShortcut(event) {
+    if (!event || event.isComposing || event.keyCode === 229 || event.repeat) return false;
+    const spec = parseSendShortcut(sendShortcut);
+    if (Boolean(event.metaKey) !== spec.meta) return false;
+    if (Boolean(event.ctrlKey) !== spec.ctrl) return false;
+    if (Boolean(event.altKey) !== spec.alt) return false;
+    if (Boolean(event.shiftKey) !== spec.shift) return false;
+    if (spec.key === 'Enter') {
+      return event.key === 'Enter' || event.code === 'Enter' || event.code === 'NumpadEnter';
+    }
+    if (/^[A-Z]$/.test(spec.key)) return event.code === `Key${spec.key}`;
+    if (/^[0-9]$/.test(spec.key)) return event.code === `Digit${spec.key}` || event.code === `Numpad${spec.key}`;
+    return event.key === spec.key;
+  }
+
   function syncSendButton() {
     const canSend = connected && composerHasSendable();
     const showStop = busy && !composerHasSendable();
     sendBtn.disabled = showStop ? false : !canSend;
     sendBtn.classList.toggle('is-stop', showStop);
-    const label = showStop ? 'Stop' : 'Send';
-    sendBtn.title = label;
-    sendBtn.setAttribute('aria-label', label);
+    const label = showStop ? '停止' : '发送';
+    sendBtn.title = showStop ? label : `${label}（${formatSendShortcut(sendShortcut)}）`;
+    sendBtn.setAttribute('aria-label', sendBtn.title);
   }
 
   function renderPending() {
@@ -740,10 +791,20 @@
     }
   }
 
+  function clearQueueNotice() {
+    if (queuedSend) return;
+    if (connectionLabel.text !== '已排队，当前回复结束后发送' && connectionLabel.text !== '已有一条消息在排队') return;
+    setStatus(connected ? 'Connected' : 'Connecting…', connected ? 'ok' : 'pending');
+  }
+
   function flushQueuedSend() {
-    if (busy || !queuedSend) return;
+    if (busy || !queuedSend) {
+      clearQueueNotice();
+      return;
+    }
     const payload = queuedSend;
     queuedSend = null;
+    clearQueueNotice();
     void deliverSend(payload);
   }
 
@@ -1218,7 +1279,7 @@
       if (navigateInputHistory('down')) event.preventDefault();
       return;
     }
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    if (isComposerSendShortcut(event)) {
       event.preventDefault();
       void sendMessage();
     }
@@ -1579,7 +1640,12 @@
     noteWorking(payload?.text);
   });
 
+  window.maintaining.onSendShortcut((payload) => {
+    applySendShortcut(payload?.sendShortcut);
+  });
+
   window.maintaining.boot().then((result) => {
+    applySendShortcut(result?.sendShortcut);
     fillCredentials(result?.credentials);
     if (Array.isArray(result?.messages) && result.messages.length) replaceHistory(result.messages);
     connected = Boolean(result?.connected);

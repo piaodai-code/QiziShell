@@ -1,6 +1,8 @@
 .DS_Store
 .env.local
 node_modules/
+vapid.json
+push-subscriptions.json
 dist/
 keepalive-bundle/
 .backup-*/
