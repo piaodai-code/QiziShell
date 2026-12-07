@@ -29,6 +29,14 @@ function shiftDay(ymd, delta) {
   return utc.toISOString().slice(0, 10);
 }
 
+function shiftMonths(ymd, delta) {
+  const [year, month, day] = String(ymd).split('-').map(Number);
+  const utc = new Date(Date.UTC(year, month - 1 + delta, 1));
+  const last = new Date(Date.UTC(utc.getUTCFullYear(), utc.getUTCMonth() + 1, 0)).getUTCDate();
+  utc.setUTCDate(Math.min(day, last));
+  return utc.toISOString().slice(0, 10);
+}
+
 function rangeEndingToday(days, timeZone) {
   const count = Math.max(1, Math.min(DAY_LIMIT, Math.floor(Number(days) || 1)));
   const end = formatDay(new Date(), timeZone);
@@ -183,6 +191,51 @@ function mergeDaily(parts, start, end) {
   return { start, end, input, output, requests, partial, days };
 }
 
+function dayTokens(day) {
+  return amount(day?.input) + amount(day?.output) + amount(day?.cacheRead) + amount(day?.cacheWrite);
+}
+
+function summarizeHeat(days, start, end, partial) {
+  let total = 0;
+  let peak = 0;
+  let active = 0;
+  for (const day of days) {
+    total += amount(day.total);
+    if (day.total > peak) peak = day.total;
+    if (day.total > 0) active += 1;
+  }
+  return { start, end, total, peak, active, partial: partial === true, days };
+}
+
+function presentHeat(summary, start, end) {
+  const daily = presentDaily(summary, start, end);
+  return summarizeHeat(
+    daily.days.map((day) => ({ date: day.date, total: dayTokens(day) })),
+    start,
+    end,
+    daily.partial,
+  );
+}
+
+function mergeHeat(parts, start, end) {
+  const days = eachDay(start, end).map((date) => ({ date, total: 0 }));
+  const byDate = new Map(days.map((day) => [day.date, day]));
+  let partial = false;
+  for (const part of parts) {
+    partial = partial || part?.partial === true;
+    for (const day of part?.days || []) {
+      const bucket = byDate.get(day.date);
+      if (bucket) bucket.total += amount(day.total);
+    }
+  }
+  return summarizeHeat(days, start, end, partial);
+}
+
+function halfYearRange(timeZone) {
+  const end = formatDay(new Date(), timeZone);
+  return { start: shiftMonths(end, -6), end };
+}
+
 function mergeModels(parts, start, end) {
   const map = new Map();
   let partial = false;
@@ -274,8 +327,22 @@ function createTokenFeature({
     sideContents.send('token:shown');
   }
 
+  function usageRefreshRace(err) {
+    return String(err?.message || '').includes('Usage refresh ended before the requested session was refreshed');
+  }
+
   async function ask(method, params) {
-    return callGatewayWithRetry(gatewayRequest, method, params, gatewayRetryable);
+    let last;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        return await callGatewayWithRetry(gatewayRequest, method, params, gatewayRetryable);
+      } catch (err) {
+        last = err;
+        if (!usageRefreshRace(err) || attempt === 3) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+      }
+    }
+    throw last;
   }
 
   ipcMain.handle('token:open', (event) => {
@@ -325,6 +392,28 @@ function createTokenFeature({
     return { daily, models: modelReport };
   }
 
+  ipcMain.handle('token:heatmap', async (event, payload) => {
+    if (!fromSide(event)) return { ok: false, error: 'Forbidden' };
+    const timeZone = systemTimeZone();
+    const range = halfYearRange(timeZone);
+    try {
+      const scopes = scopeList(payload?.agentIds);
+      const parts = await mapLimit(scopes, 3, async (scope) => {
+        const cost = await ask('usage.cost', {
+          ...scope,
+          startDate: range.start,
+          endDate: range.end,
+          mode: 'specific',
+          timeZone,
+        });
+        return presentHeat(cost, range.start, range.end);
+      });
+      return { ok: true, heat: mergeHeat(parts, range.start, range.end) };
+    } catch (err) {
+      return { ok: false, error: err?.message || '没有取到用量' };
+    }
+  });
+
   ipcMain.handle('token:query', async (event, payload) => {
     if (!fromSide(event)) return { ok: false, error: 'Forbidden' };
     const timeZone = systemTimeZone();
@@ -356,6 +445,8 @@ module.exports = {
   createTokenFeature,
   rangeEndingToday,
   presentDaily,
+  presentHeat,
+  mergeHeat,
   presentModels,
   presentAgents,
   mergeDaily,

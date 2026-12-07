@@ -62,6 +62,37 @@
         <div class="model-list" id="model-list"></div>
       </div>
     </section>
+
+    <section class="section heat">
+      <div class="heat-rule"></div>
+      <div class="heat-board">
+        <div class="heat-head">
+          <h2>调用热力图</h2>
+          <div class="heat-sub">
+            <div class="section-date">历史用量 · 不随上方日期筛选变化</div>
+            <div class="heat-span" id="heat-span"></div>
+          </div>
+        </div>
+        <div class="chart-block" id="heat-block">
+          <div class="countdown" id="heat-countdown" hidden>正在计算</div>
+          <div class="heat-cal" id="heat-cal"></div>
+        </div>
+        <div class="heat-scale" aria-hidden="true">
+          <span>少</span>
+          <i class="lv0"></i>
+          <i class="lv1"></i>
+          <i class="lv2"></i>
+          <i class="lv3"></i>
+          <i class="lv4"></i>
+          <span>多</span>
+        </div>
+      </div>
+      <div class="heat-stats">
+        <div><div class="heat-num" id="heat-total">—</div><div class="heat-cap">累计 Token</div></div>
+        <div><div class="heat-num" id="heat-peak">—</div><div class="heat-cap">单日峰值</div></div>
+        <div><div class="heat-num" id="heat-active">—</div><div class="heat-cap">活跃天数</div></div>
+      </div>
+    </section>
   </div>
   <div class="cal-pop" id="cal-pop" hidden>
     <div class="cal-bar">

@@ -245,6 +245,171 @@ function render() {
   drawModels();
 }
 
+let heat = null;
+let heatGen = 0;
+let heatTries = 0;
+const heatCells = new Map();
+
+function padDate(ymd) {
+  const [, month, day] = String(ymd).split('-');
+  return `${month}/${day}`;
+}
+
+function utcDay(ymd) {
+  const [year, month, day] = String(ymd).split('-').map(Number);
+  return new Date(Date.UTC(year, month - 1, day));
+}
+
+function addUtcDays(ymd, delta) {
+  const date = utcDay(ymd);
+  date.setUTCDate(date.getUTCDate() + delta);
+  return date.toISOString().slice(0, 10);
+}
+
+function mondayOnOrBefore(ymd) {
+  const dow = utcDay(ymd).getUTCDay();
+  return addUtcDays(ymd, dow === 0 ? -6 : 1 - dow);
+}
+
+function heatCuts(values) {
+  const positive = values.filter((value) => value > 0).sort((a, b) => a - b);
+  if (!positive.length) return null;
+  const pick = (portion) => {
+    const index = (positive.length - 1) * portion;
+    const lower = Math.floor(index);
+    const upper = Math.ceil(index);
+    return positive[lower] + (positive[upper] - positive[lower]) * (index - lower);
+  };
+  return [pick(0.25), pick(0.5), pick(0.75)];
+}
+
+function heatLevel(value, cuts) {
+  if (!(value > 0) || !cuts) return 0;
+  if (value <= cuts[0]) return 1;
+  if (value <= cuts[1]) return 2;
+  if (value <= cuts[2]) return 3;
+  return 4;
+}
+
+function renderHeat() {
+  const root = document.getElementById('heat-cal');
+  root.replaceChildren();
+  heatCells.clear();
+  if (!heat?.days?.length) {
+    document.getElementById('heat-span').textContent = '';
+    return;
+  }
+  document.getElementById('heat-span').textContent = `${padDate(heat.start)}–${padDate(heat.end)}`;
+  document.getElementById('heat-total').textContent = compact(heat.total);
+  document.getElementById('heat-peak').textContent = compact(heat.peak);
+  document.getElementById('heat-active').textContent = exact(heat.active);
+  document.getElementById('heat-total').title = exact(heat.total);
+  document.getElementById('heat-peak').title = exact(heat.peak);
+
+  const byDate = new Map(heat.days.map((day) => [day.date, Number(day.total) || 0]));
+  const cuts = heatCuts([...byDate.values()]);
+  const weeks = [];
+  for (let cursor = mondayOnOrBefore(heat.start); cursor <= heat.end && weeks.length < 40; cursor = addUtcDays(cursor, 7)) {
+    const days = [];
+    for (let i = 0; i < 7; i += 1) days.push(addUtcDays(cursor, i));
+    weeks.push(days);
+  }
+
+  const columns = `repeat(${weeks.length}, minmax(0, 1fr))`;
+  const months = document.createElement('div');
+  months.className = 'heat-months';
+  months.style.gridTemplateColumns = columns;
+  let labeled = '';
+  weeks.forEach((days, index) => {
+    const mark = document.createElement('span');
+    const inRange = days.filter((date) => date >= heat.start && date <= heat.end);
+    const firstOfMonth = inRange.find((date) => date.slice(8) === '01');
+    const source = firstOfMonth || (index === 0 ? inRange[0] : '');
+    if (source) {
+      const label = `${Number(source.slice(5, 7))}月`;
+      if (label !== labeled) {
+        mark.textContent = label;
+        labeled = label;
+      }
+    }
+    months.append(mark);
+  });
+
+  const dows = document.createElement('div');
+  dows.className = 'heat-dows';
+  for (const name of ['一', '二', '三', '四', '五', '六', '日']) {
+    const row = document.createElement('span');
+    row.textContent = name;
+    dows.append(row);
+  }
+
+  const weekGrid = document.createElement('div');
+  weekGrid.className = 'heat-weeks';
+  weekGrid.style.gridTemplateColumns = columns;
+  for (const days of weeks) {
+    const col = document.createElement('div');
+    col.className = 'heat-week';
+    for (const date of days) {
+      const cell = document.createElement('i');
+      cell.className = 'heat-cell';
+      if (date < heat.start || date > heat.end) {
+        cell.classList.add('is-out');
+      } else {
+        const total = byDate.get(date) || 0;
+        const level = heatLevel(total, cuts);
+        if (level) cell.classList.add(`lv${level}`);
+        cell.dataset.date = date;
+        heatCells.set(date, total);
+      }
+      col.append(cell);
+    }
+    weekGrid.append(col);
+  }
+
+  const monthRow = document.createElement('div');
+  monthRow.className = 'heat-months-row';
+  const gutter = document.createElement('div');
+  gutter.className = 'heat-gutter';
+  monthRow.append(gutter, months);
+  const rows = document.createElement('div');
+  rows.className = 'heat-rows';
+  rows.append(dows, weekGrid);
+  root.append(monthRow, rows);
+}
+
+async function loadHeatmap(refresh) {
+  const gen = ++heatGen;
+  if (!refresh) heatTries = 0;
+  const slow = window.setTimeout(() => {
+    if (gen !== heatGen) return;
+    showCountdown('heat');
+  }, refresh ? 0 : 400);
+  let result;
+  try {
+    result = await window.tokenUsage.heatmap({ agentIds: [] });
+  } catch (err) {
+    result = { ok: false, error: err?.message || '没有取到用量' };
+  }
+  window.clearTimeout(slow);
+  if (gen !== heatGen) return;
+  if (!result?.ok) {
+    hideCountdown('heat');
+    if (!heat) showStatus(result?.error || '没有取到用量');
+    return;
+  }
+  heat = result.heat;
+  renderHeat();
+  if (heat?.partial && heatTries < 4) {
+    heatTries += 1;
+    showCountdown('heat');
+    window.setTimeout(() => {
+      if (gen === heatGen) loadHeatmap(true);
+    }, 2500);
+    return;
+  }
+  hideCountdown('heat');
+}
+
 function markRanges() {
   for (const button of document.querySelectorAll('#daily-ranges button')) {
     const custom = button.dataset.custom === 'daily';
@@ -283,7 +448,7 @@ async function load(refresh) {
   window.clearTimeout(slow);
   if (gen !== queryGen) return;
   if (!result?.ok) {
-    showStatus(result?.error || '没有取到用量');
+    if (!report) showStatus(result?.error || '没有取到用量');
     hideCountdown('daily');
     hideCountdown('model');
     return;
@@ -597,6 +762,13 @@ modelList.addEventListener('mousemove', (event) => {
 });
 modelList.addEventListener('mouseleave', hideTip);
 
+document.getElementById('heat-cal').addEventListener('mousemove', (event) => {
+  const cell = event.target.closest('.heat-cell');
+  if (!cell || !cell.dataset.date) { hideTip(); return; }
+  placeTip(event, shortDate(cell.dataset.date), [`合计 ${exact(heatCells.get(cell.dataset.date) || 0)}`]);
+});
+document.getElementById('heat-cal').addEventListener('mouseleave', hideTip);
+
 window.addEventListener('resize', () => {
   if (report) render();
 });
@@ -607,6 +779,8 @@ renderAgents();
 window.tokenUsage.onShown(() => {
   loadAgents();
   load(false);
+  loadHeatmap(false);
 });
 loadAgents();
 load(false);
+loadHeatmap(false);
