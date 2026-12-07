@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none';">
+  <title>Token</title>
+  <link rel="stylesheet" href="token.css">
+</head>
+<body>
+  <div class="pane">
+    <header class="heading">
+      <h1 class="title">Token</h1>
+      <div class="agent-menu" id="agent-menu">
+        <button type="button" class="agent-button" id="agent-button" aria-haspopup="listbox" aria-expanded="false">
+          <span class="filter-label">Agent</span>
+          <span class="selected-summary" id="agent-summary">全部</span>
+          <i class="chevron" aria-hidden="true"></i>
+        </button>
+        <div class="agent-pop" id="agent-pop" hidden role="listbox" aria-label="Agent"></div>
+      </div>
+    </header>
+    <p class="status" id="status" hidden></p>
+    <div class="stats">
+      <div class="stat"><div class="stat-label">总输入</div><div class="stat-value" id="stat-input">—</div></div>
+      <div class="stat"><div class="stat-label">总输出</div><div class="stat-value" id="stat-output">—</div></div>
+      <div class="stat"><div class="stat-label">请求次数</div><div class="stat-value" id="stat-requests">—</div></div>
+    </div>
+
+    <section class="section">
+      <div class="section-head">
+        <div>
+          <h2>每日消耗</h2>
+          <div class="section-date" id="daily-range"></div>
+        </div>
+        <div class="ranges" id="daily-ranges">
+          <button type="button" data-days="7">最近7天</button>
+          <button type="button" data-days="30">最近1个月</button>
+          <button type="button" data-custom="daily">自定义</button>
+        </div>
+      </div>
+      <div class="chart-block" id="daily-block">
+        <div class="countdown" id="daily-countdown" hidden>正在计算</div>
+        <div class="chart" id="daily-chart"></div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-head">
+        <div>
+          <h2>各模型</h2>
+          <div class="section-date" id="model-range"></div>
+        </div>
+        <div class="ranges" id="model-ranges">
+          <button type="button" data-days="1">当天</button>
+          <button type="button" data-days="7">最近7天</button>
+          <button type="button" data-custom="model">自定义</button>
+        </div>
+      </div>
+      <div class="chart-block" id="model-block">
+        <div class="countdown" id="model-countdown" hidden>正在计算</div>
+        <div class="model-list" id="model-list"></div>
+      </div>
+    </section>
+  </div>
+  <div class="cal-pop" id="cal-pop" hidden>
+    <div class="cal-bar">
+      <button type="button" data-nav="-12" aria-label="上一年">«</button>
+      <button type="button" data-nav="-1" aria-label="上个月">‹</button>
+      <div class="cal-titles">
+        <div class="cal-title" id="cal-title-left"></div>
+        <div class="cal-title" id="cal-title-right"></div>
+      </div>
+      <button type="button" data-nav="1" aria-label="下个月">›</button>
+      <button type="button" data-nav="12" aria-label="下一年">»</button>
+    </div>
+    <div class="cal-body">
+      <div id="cal-left"></div>
+      <div id="cal-right"></div>
+    </div>
+  </div>
+  <div class="tip" id="tip" hidden></div>
+  <script src="token.js"></script>
+</body>
+</html>

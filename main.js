@@ -7,6 +7,7 @@ const { shouldAllowInsecureTls, rejectUnauthorizedForUrl } = require('./tls-poli
 const { MaintainingSession } = require('./maintaining-session');
 const { createKeepaliveFeature } = require('./keepalive-main');
 const { createAutomationFeature } = require('./automation-main');
+const { createTokenFeature } = require('./token-main');
 const { buildExportMarkdown } = require('./export-html');
 const { buildExportDocx } = require('./export-docx');
 const { checkForUpdate, downloadAndInstallUpdate } = require('./update-checker');
@@ -116,9 +117,14 @@ let maintainerSideKind = '';
 let maintainerSideWidth = 0;
 let maintainerSideApplying = false;
 const AUTOMATION_SIDE_WIDTH = 640;
+const TOKEN_SIDE_WIDTH = 640;
 // Narrowed to three quarters of the previous 598px panel.
 const KEEPALIVE_SIDE_WIDTH = 449;
-const maintainerSideWidths = { keepalive: KEEPALIVE_SIDE_WIDTH, automation: AUTOMATION_SIDE_WIDTH };
+const maintainerSideWidths = {
+  keepalive: KEEPALIVE_SIDE_WIDTH,
+  automation: AUTOMATION_SIDE_WIDTH,
+  token: TOKEN_SIDE_WIDTH,
+};
 const maintainerSideViews = {};
 let maintainingSession = null;
 
@@ -668,6 +674,29 @@ const automationFeature = createAutomationFeature({
     composerAlerts.automation = failed === true;
     publishComposerAlerts();
   },
+  openBesideMaintainer: (kind) => toggleMaintainerSide(kind),
+});
+const tokenFeature = createTokenFeature({
+  ipcMain,
+  gatewayRequest: async (method, params) => {
+    const client = ensureGateway();
+    await client.waitForConnect();
+    return client.request(method, params, { timeoutMs: 30_000 });
+  },
+  gatewayRetryable: (err) => {
+    let client;
+    try {
+      client = ensureGateway();
+    } catch {
+      return false;
+    }
+    return isRetryableGatewayDisconnect(err, {
+      connected: client.connected === true,
+      socketRetiring: client.socketRetiring === true,
+      readyState: client.ws?.readyState,
+    });
+  },
+  isMaintainingWindowSender: (event) => Boolean(getAuthorizedMaintainingWindow(event)),
   openBesideMaintainer: (kind) => toggleMaintainerSide(kind),
 });
 let tray = null;
@@ -7821,8 +7850,16 @@ function saveMaintainingWindowState() {
 }
 
 const SIDE_MIN_CHAT = 440;
-const SIDE_MIN_PANEL = { keepalive: KEEPALIVE_SIDE_WIDTH, automation: AUTOMATION_SIDE_WIDTH };
-const SIDE_FIXED_WIDTH = { keepalive: KEEPALIVE_SIDE_WIDTH, automation: AUTOMATION_SIDE_WIDTH };
+const SIDE_MIN_PANEL = {
+  keepalive: KEEPALIVE_SIDE_WIDTH,
+  automation: AUTOMATION_SIDE_WIDTH,
+  token: TOKEN_SIDE_WIDTH,
+};
+const SIDE_FIXED_WIDTH = {
+  keepalive: KEEPALIVE_SIDE_WIDTH,
+  automation: AUTOMATION_SIDE_WIDTH,
+  token: TOKEN_SIDE_WIDTH,
+};
 
 function sideFixedWidth(kind) {
   return SIDE_FIXED_WIDTH[kind] || 0;
@@ -7847,8 +7884,12 @@ function publishMaintainerSide() {
 
 function ensureMaintainerSideView(kind) {
   if (maintainerSideViews[kind]) return maintainerSideViews[kind];
-  const file = kind === 'keepalive' ? 'keepalive.html' : 'automation.html';
-  const preload = kind === 'keepalive' ? 'keepalive-preload.js' : 'automation-preload.js';
+  const page = kind === 'keepalive'
+    ? ['keepalive.html', 'keepalive-preload.js', '#f2f2f2']
+    : kind === 'automation'
+      ? ['automation.html', 'automation-preload.js', '#f7f7f9']
+      : ['token.html', 'token-preload.js', '#f7f7f9'];
+  const [file, preload, background] = page;
   const view = new WebContentsView({
     webPreferences: {
       preload: path.join(__dirname, preload),
@@ -7858,9 +7899,10 @@ function ensureMaintainerSideView(kind) {
       devTools: Boolean(process.env.QIZI_DEVTOOLS_PORT),
     },
   });
-  view.setBackgroundColor(kind === 'automation' ? '#f7f7f9' : '#f2f2f2');
+  view.setBackgroundColor(background);
   if (kind === 'keepalive') keepaliveFeature.attach(view.webContents);
-  else automationFeature.attach(view.webContents);
+  else if (kind === 'automation') automationFeature.attach(view.webContents);
+  else tokenFeature.attach(view.webContents);
   view.webContents.loadFile(path.join(__dirname, file));
   maintainerSideViews[kind] = view;
   return view;

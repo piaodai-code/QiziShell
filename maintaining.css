@@ -225,7 +225,6 @@ body.side-open .scroll-bottom-btn {
 .scroll-bottom-btn { opacity: 0.32; }
 .scroll-bottom-btn:hover,
 .scroll-bottom-btn:active { opacity: 0.5; }
-body.side-open .titlebar { padding-right: calc(var(--side-w, 0px) + 14px); }
 body.side-open .titlebar-center { left: calc((100% - var(--side-w, 0px)) / 2); }
 .side-split {
   position: fixed;

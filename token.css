@@ -1,0 +1,329 @@
+:root { color-scheme: light; }
+html { height: 100%; }
+body {
+  margin: 0;
+  min-height: 100%;
+  box-sizing: border-box;
+  padding: 12px;
+  font: 15px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+  letter-spacing: -0.015em;
+  color: #1d1d1f;
+  background: #f7f7f9;
+}
+.pane {
+  box-sizing: border-box;
+  min-height: calc(100vh - 24px);
+  padding: 20px 16px 24px;
+  background: #fff;
+  border: 1px solid #e8e8ec;
+  border-radius: 15px;
+}
+.heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+.title {
+  margin: 0;
+  font-size: 24px;
+  line-height: 1.1;
+  font-weight: 690;
+  letter-spacing: -0.045em;
+}
+.agent-menu { position: relative; flex: none; max-width: 58%; }
+.agent-button {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-height: 34px;
+  max-width: 100%;
+  padding: 7px 10px;
+  border: 1px solid #e2e4e7;
+  border-radius: 11px;
+  background: #fff;
+  color: #34363a;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  line-height: 1.35;
+  cursor: pointer;
+}
+.agent-button:hover, .agent-button[aria-expanded="true"] {
+  background: #fafbfa;
+  border-color: #cbd9ce;
+}
+.filter-label { flex: none; color: #858991; font-size: 10px; line-height: 1.7; }
+.selected-summary { font-weight: 570; }
+.chevron {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin: 4px 0 0 auto;
+  border-right: 1.5px solid #777b80;
+  border-bottom: 1.5px solid #777b80;
+  transform: rotate(45deg) translateY(-2px);
+}
+.agent-pop {
+  position: absolute;
+  z-index: 4;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 210px;
+  max-height: 280px;
+  overflow: auto;
+  padding: 7px;
+  border: 1px solid #e4e6e8;
+  border-radius: 13px;
+  background: #fff;
+  box-shadow: 0 12px 32px rgba(24, 37, 29, 0.1);
+}
+.agent-pop[hidden] { display: none; }
+.agent-pop label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  color: #34363a;
+  font-size: 12px;
+  cursor: pointer;
+}
+.agent-pop label:hover { background: #f6f8f6; }
+.agent-pop input { width: 15px; height: 15px; margin: 0; accent-color: #4c8d5c; }
+.agent-foot {
+  padding: 8px 9px 4px;
+  border-top: 1px solid #f0f1f2;
+  color: #8b8e94;
+  font-size: 10px;
+}
+.status { margin: 0 0 12px; color: #b3261e; font-size: 13px; }
+.status[hidden] { display: none; }
+.stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 20px;
+}
+.stat {
+  min-height: 76px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: linear-gradient(120deg, #f4f9f5, #edf5ef);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+.stat-label { color: #69756c; font-size: 12px; }
+.stat-value {
+  margin-top: 4px;
+  color: #347844;
+  font-size: 25px;
+  line-height: 1.1;
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  font-variant-numeric: tabular-nums;
+}
+.section { margin-top: 22px; }
+.section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.section-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 670;
+  letter-spacing: -0.03em;
+}
+.section-date { margin-top: 4px; color: #858991; font-size: 11px; }
+.ranges { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
+.ranges button {
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid #e1e3e6;
+  border-radius: 10px;
+  background: #fff;
+  color: #35373b;
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ranges button.is-on {
+  border-color: #d4e5d8;
+  background: #edf6ef;
+  color: #356d43;
+}
+.chart-block { position: relative; }
+.chart { position: relative; height: 260px; margin-top: 8px; }
+.y-label {
+  position: absolute;
+  left: 0;
+  width: 46px;
+  text-align: right;
+  color: #8b8f96;
+  font-size: 10px;
+  transform: translateY(-50%);
+}
+.plot {
+  position: absolute;
+  inset: 22px 8px 30px 54px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+.gridline { height: 1px; background: #e7e9eb; }
+.bars {
+  position: absolute;
+  inset: 22px 8px 30px 56px;
+  display: grid;
+  align-items: end;
+  gap: 4px;
+}
+.bar-col {
+  position: relative;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+}
+.bar {
+  width: 100%;
+  max-width: 132px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column-reverse;
+  overflow: hidden;
+  border-radius: 5px 5px 0 0;
+}
+.bar-seg { display: block; width: 100%; border-top: 1px solid rgba(255, 255, 255, 0.4); }
+.bar-seg.input { background: #285d36; }
+.bar-seg.output { background: #438c54; }
+.bar-seg.cacheRead { background: #8ecba0; }
+.bar-seg.cacheWrite { background: #c7e5ce; }
+.bar-date {
+  position: absolute;
+  bottom: -22px;
+  color: #858991;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.model-list { display: flex; flex-direction: column; gap: 10px; margin-top: 17px; }
+.model-row {
+  display: grid;
+  grid-template-columns: minmax(96px, 170px) minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+.model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  color: #373a3e;
+  font-size: 11px;
+}
+.model-track { height: 20px; border-radius: 8px; }
+.model-bar { height: 100%; min-width: 2px; border-radius: 7px; }
+.empty { margin: 28px 0; color: #858991; font-size: 13px; }
+.countdown {
+  position: absolute;
+  z-index: 2;
+  left: 50%;
+  top: 36px;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(40, 93, 54, 0.92);
+  color: #fff;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  white-space: nowrap;
+}
+.countdown[hidden] { display: none; }
+.cal-pop {
+  position: fixed;
+  z-index: 6;
+  width: min(560px, calc(100vw - 24px));
+  padding: 8px 10px 12px;
+  border: 1px solid #ececf0;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.12);
+}
+.cal-pop[hidden] { display: none; }
+.cal-bar { display: flex; align-items: center; gap: 2px; margin-bottom: 4px; }
+.cal-titles { flex: 1; display: grid; grid-template-columns: 1fr 1fr; }
+.cal-bar button {
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #8a9096;
+  font: inherit;
+  font-size: 16px;
+  cursor: pointer;
+}
+.cal-bar button:hover { background: #f3f3f5; color: #1d1d1f; }
+.cal-title { text-align: center; font-weight: 650; font-size: 14px; }
+.cal-body { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.cal-week, .cal-grid { display: grid; grid-template-columns: repeat(7, 1fr); }
+.cal-week { color: #1d1d1f; font-size: 13px; text-align: center; padding: 6px 0; }
+.day {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 36px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: #1d1d1f;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.day .band {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 0;
+  right: 0;
+  background: #d8f5c8;
+}
+.day.is-start .band { left: 50%; }
+.day.is-end .band { right: 50%; }
+.day.is-start.is-end .band { display: none; }
+.day .num {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+.day.is-start .num, .day.is-end .num { background: #137333; color: #fff; }
+.day.is-out { color: #c5c5cb; }
+.day.is-future { color: #c5c5cb; background: #f3f3f5; cursor: default; }
+.day.is-future .num { background: transparent; color: inherit; }
+.tip {
+  position: fixed;
+  z-index: 5;
+  max-width: 240px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(28, 28, 30, 0.92);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.45;
+  pointer-events: none;
+}
+.tip[hidden] { display: none; }
+.tip b { font-weight: 650; }
+.tip div { font-variant-numeric: tabular-nums; }

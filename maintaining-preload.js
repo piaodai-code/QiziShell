@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('qiziLocalTime', {
 contextBridge.exposeInMainWorld('maintaining', {
   openKeepalive: () => ipcRenderer.invoke('keepalive:open'),
   openAutomation: () => ipcRenderer.invoke('automation:open'),
+  openToken: () => ipcRenderer.invoke('token:open'),
   setSideWidth: (width) => ipcRenderer.send('maintaining:side-width', width),
   setChatWidth: (width) => ipcRenderer.send('maintaining:chat-width', width),
   onSide: (callback) => {

@@ -1364,6 +1364,7 @@
     sideCollapse.hidden = !(open && sideWidth > 0);
     document.getElementById('keepalive-open-btn').classList.toggle('is-open', open && state.kind === 'keepalive');
     document.getElementById('automation-open-btn').classList.toggle('is-open', open && state.kind === 'automation');
+    document.getElementById('token-open-btn').classList.toggle('is-open', open && state.kind === 'token');
   }
 
   document.getElementById('keepalive-open-btn').addEventListener('click', async () => {
@@ -1372,11 +1373,15 @@
   document.getElementById('automation-open-btn').addEventListener('click', async () => {
     applySide(await window.maintaining.openAutomation());
   });
+  document.getElementById('token-open-btn').addEventListener('click', async () => {
+    applySide(await window.maintaining.openToken());
+  });
   window.maintaining.onAlerts(applyComposerAlerts);
   window.maintaining.onSide(applySide);
   sideCollapse.addEventListener('click', async () => {
     if (sideKind === 'keepalive') applySide(await window.maintaining.openKeepalive());
     else if (sideKind === 'automation') applySide(await window.maintaining.openAutomation());
+    else if (sideKind === 'token') applySide(await window.maintaining.openToken());
   });
 
   sideSplit.addEventListener('pointerdown', (event) => {
@@ -1388,7 +1393,7 @@
   sideSplit.addEventListener('pointermove', (event) => {
     if (!sideDrag) return;
     const dx = event.screenX - sideDrag.x;
-    if (sideDrag.kind === 'automation' || sideDrag.kind === 'keepalive') {
+    if (sideDrag.kind === 'automation' || sideDrag.kind === 'keepalive' || sideDrag.kind === 'token') {
       window.maintaining.setChatWidth(sideDrag.windowWidth - sideDrag.width + dx);
       return;
     }

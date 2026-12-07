@@ -1,6 +1,6 @@
 {
   "name": "qizi-shell",
-  "version": "0.3.11",
+  "version": "0.3.12",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -64,6 +64,11 @@
       "automation.html",
       "automation.css",
       "automation.js",
+      "token-main.js",
+      "token-preload.js",
+      "token.html",
+      "token.css",
+      "token.js",
       "keepalive-server/服务端安装.md",
       "keepalive-server/保活维护.md",
       "keepalive-server/日常发布.md",
