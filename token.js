@@ -128,6 +128,21 @@ function labeledIndexes(count) {
   return indexes;
 }
 
+function renderDailyLegend() {
+  const root = document.getElementById('daily-legend');
+  root.replaceChildren();
+  for (const part of STACK) {
+    const row = document.createElement('span');
+    row.className = 'swatch';
+    const swatch = document.createElement('i');
+    swatch.style.background = part.color;
+    const label = document.createElement('span');
+    label.textContent = part.label;
+    row.append(swatch, label);
+    root.append(row);
+  }
+}
+
 function drawDaily() {
   const days = report?.daily?.days || [];
   dailyChart.replaceChildren();
@@ -587,6 +602,7 @@ window.addEventListener('resize', () => {
 });
 
 markRanges();
+renderDailyLegend();
 renderAgents();
 window.tokenUsage.onShown(() => {
   loadAgents();
