@@ -76,6 +76,11 @@ const settingsTestBtn = document.getElementById('settings-test-btn');
 const settingsLaunchAtLogin = document.getElementById('settings-launch-at-login');
 const settingsShowMainOnLaunch = document.getElementById('settings-show-main-on-launch');
 const settingsConciseMessages = document.getElementById('settings-concise-messages');
+const settingsAutoHandoff = document.getElementById('settings-auto-handoff');
+const composerHandoffBarEl = document.getElementById('composer-handoff-bar');
+const composerHandoffTextEl = document.getElementById('composer-handoff-text');
+const handoffNowBtn = document.getElementById('handoff-now-btn');
+const handoffCancelBtn = document.getElementById('handoff-cancel-btn');
 const settingsMessageSound = document.getElementById('settings-message-sound');
 const settingsMessageSoundSelect = document.getElementById('settings-message-sound-id');
 const settingsSoundPreviewBtn = document.getElementById('settings-sound-preview');
@@ -98,6 +103,8 @@ const MESSAGE_SOUNDS = [
 let messageSoundEnabled = false;
 let messageSoundId = MESSAGE_SOUNDS[0].id;
 let conciseMessages = true;
+let autoHandoffEnabled = true;
+let autoHandoffThreshold = 75;
 let sendShortcut = 'Enter';
 let draftSendShortcut = 'Enter';
 let sendShortcutCapturing = false;
@@ -3520,17 +3527,31 @@ function liveMessagesBelongToSession(sessionKey) {
   return tagged > 0;
 }
 
+async function flushMessageArchive(sessionKey) {
+  const key = String(sessionKey || '').trim();
+  if (!key) return;
+  const pending = archiveWriteChain.get(key);
+  if (pending) {
+    try {
+      await pending;
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function exportHistoryArchiveForSession(sessionKey) {
   const key = String(sessionKey || '').trim();
+  const stored = readRawStoredMessagesForSession(key);
   if (key === currentSessionKey && liveMessagesBelongToSession(key)) {
     const live = [];
     for (const msg of messages) {
       const record = archiveRecordFromMessage(msg);
       if (record) live.push(record);
     }
-    if (live.length > 0) return finalizeHistoryMessages(live);
+    if (live.length > 0) return mergeArchiveRecords(stored, live);
   }
-  return finalizeHistoryMessages(readRawStoredMessagesForSession(key));
+  return finalizeHistoryMessages(stored);
 }
 
 function syncCurrentRunIdFromMessages() {
@@ -3732,6 +3753,48 @@ function storedMessageIdentity(msg) {
   return `${msg?.who || ''}\0${ms}\0${text}\0${quote}\0${forward}`;
 }
 
+function mixArchiveHash(hash, value) {
+  const text = value == null ? '' : String(value);
+  let next = Math.imul(hash ^ text.length, 16777619);
+  for (let i = 0; i < text.length; i += 1) {
+    next = Math.imul(next ^ text.charCodeAt(i), 16777619);
+  }
+  return next >>> 0;
+}
+
+function historyArchiveSignature(records) {
+  let hash = mixArchiveHash(2166136261, records.length);
+  for (const record of records) {
+    hash = mixArchiveHash(hash, record.who);
+    hash = mixArchiveHash(hash, record.serverId);
+    hash = mixArchiveHash(hash, record.sentAtMs);
+    hash = mixArchiveHash(hash, record.sentTime);
+    hash = mixArchiveHash(hash, record.time);
+    hash = mixArchiveHash(hash, record.text);
+    hash = mixArchiveHash(hash, record.quote?.authorLabel);
+    hash = mixArchiveHash(hash, record.quote?.text);
+    hash = mixArchiveHash(hash, record.forward?.authorLabel);
+    hash = mixArchiveHash(hash, record.forward?.text);
+    hash = mixArchiveHash(hash, record.pendingSend ? 1 : 0);
+    hash = mixArchiveHash(hash, record.stopReason);
+    hash = mixArchiveHash(hash, record.runId);
+    const images = Array.isArray(record.images) ? record.images : [];
+    hash = mixArchiveHash(hash, images.length);
+    for (const image of images) hash = mixArchiveHash(hash, image?.dataUrl);
+    const files = Array.isArray(record.files) ? record.files : [];
+    hash = mixArchiveHash(hash, files.length);
+    for (const file of files) {
+      hash = mixArchiveHash(hash, file?.name);
+      hash = mixArchiveHash(hash, file?.size);
+      hash = mixArchiveHash(hash, file?.mimeType);
+      hash = mixArchiveHash(hash, file?.dataUrl);
+    }
+  }
+  return hash;
+}
+
+const historyPokeSignatures = new Map();
+
 function rememberReconciledHistory(sessionKey, list) {
   const key = String(sessionKey || '').trim();
   if (!ENABLE_LOCAL_MESSAGE_SAVE || !key || !Array.isArray(list) || list.length === 0) return;
@@ -3746,7 +3809,16 @@ function rememberReconciledHistory(sessionKey, list) {
     records.push(record);
   }
   if (!records.length) return;
-  const payload = finalizeHistoryMessages(records);
+  const existing = readRawStoredMessagesForSession(key);
+  let known = historyPokeSignatures.get(key);
+  if (known == null) {
+    known = historyArchiveSignature(existing);
+    historyPokeSignatures.set(key, known);
+  }
+  const payload = mergeArchiveRecords(existing, records);
+  const signature = historyArchiveSignature(payload);
+  if (signature === known) return;
+  historyPokeSignatures.set(key, signature);
   messageArchiveCache.set(key, payload);
   void persistMessageArchive(key, payload);
   if (window.qizi?.pokeHistoryWindow) void window.qizi.pokeHistoryWindow();
@@ -4982,6 +5054,7 @@ function historyViewMovedOn(epoch, sessionKey) {
 
 /** 一轮结束时对最新一页，把本地还没有的消息补上并保存。 */
 async function reconcileOpenSessionTail() {
+  if (handoffRunning) return false;
   if (!ENABLE_GATEWAY_HISTORY_SYNC || !window.qizi?.loadHistory) return false;
   if (gatewayTailWouldInterruptLiveRun()) return false;
   const epochAtStart = chatScopeEpoch;
@@ -4993,6 +5066,7 @@ async function reconcileOpenSessionTail() {
     console.warn('[qizi] 拉取最新一页失败', err);
     return false;
   }
+  if (handoffRunning) return false;
   if (!tail?.ok || !Array.isArray(tail.messages)) return false;
   const tailKey = String(tail.sessionKey || sessionAtStart).trim();
   if (historyViewMovedOn(epochAtStart, sessionAtStart) || (tailKey && tailKey !== currentSessionKey)) {
@@ -5024,6 +5098,8 @@ function gatewayTailWouldInterruptLiveRun() {
 
 async function syncHistoryFromGatewayOnce(options = {}) {
   if (!ENABLE_GATEWAY_HISTORY_SYNC) return;
+  // 交接摘要还在同一条旧会话里生成。这期间去同步，会把摘要提示、压缩提示和旧聊天一起画出来。
+  if (handoffRunning && options.freshSession !== true) return;
   if (sessionSwitchSettling && options.duringSwitch !== true) return;
   if (!window.qizi.loadHistory) return;
   const epochAtStart = chatScopeEpoch;
@@ -5034,7 +5110,8 @@ async function syncHistoryFromGatewayOnce(options = {}) {
   });
   try {
     const externalStreamOpen = messages.some((message) => message.external && message.streaming);
-    if (!externalStreamOpen) {
+    // 交接后的新会话不能先拿旧气泡去吸收网关尾页，否则整段旧聊天会先画回来。
+    if (!options.freshSession && !externalStreamOpen) {
       await reconcileOpenSessionTail();
       if (historyViewMovedOn(epochAtStart, sessionAtStart)) return;
     }
@@ -5099,8 +5176,12 @@ async function syncHistoryFromGatewayOnce(options = {}) {
 
     if (result.messages.length === 0 && messages.length > 0 && options.allowEmptyServer !== true) return;
 
-    const priorInflight = messages.filter((m) => m.streaming);
-    let nextMessages = buildDisplayHistoryFromGateway(result.messages, messages);
+    if (handoffRunning && options.freshSession !== true) return;
+    const priorInflight = options.freshSession ? [] : messages.filter((m) => m.streaming);
+    // 新会话只显示网关重置后的记录。旧会话里没对上编号、还标着待确认的用户气泡
+    // 不能再贴到新会话末尾，那些话已经留在历史归档里。
+    const localOverlay = options.freshSession ? [] : messages;
+    let nextMessages = buildDisplayHistoryFromGateway(result.messages, localOverlay);
     if (priorInflight.length > 0) {
       nextMessages = reattachInFlightStreaming(nextMessages, priorInflight);
     }
@@ -5326,6 +5407,209 @@ function setModelBadgeText(text) {
 
 const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * 6.5;
 let contextUsageDetail = null;
+let handoffCountdownTimer = null;
+let handoffCountdownLeft = 0;
+let handoffCountdownSessionKey = '';
+let handoffRunning = false;
+let handoffDismissedSignature = '';
+const handoffCooldownBySession = new Map();
+
+function handoffStateSignature(sessionKey) {
+  const last = messages[messages.length - 1];
+  return `${sessionKey || ''}:${messages.length}:${last?.serverId || last?.id || ''}`;
+}
+
+function hideHandoffBar() {
+  if (!composerHandoffBarEl) return;
+  composerHandoffBarEl.hidden = true;
+  composerHandoffBarEl.classList.remove('is-running');
+}
+
+function cancelHandoffCountdown({ rememberDismiss = false } = {}) {
+  if (handoffCountdownTimer) {
+    clearInterval(handoffCountdownTimer);
+    handoffCountdownTimer = null;
+  }
+  handoffCountdownLeft = 0;
+  handoffCountdownSessionKey = '';
+  if (rememberDismiss && currentSessionKey) {
+    handoffDismissedSignature = handoffStateSignature(currentSessionKey);
+  }
+  if (!handoffRunning) hideHandoffBar();
+}
+
+function applyAutoHandoffSettings(snapshot) {
+  autoHandoffEnabled = snapshot?.autoHandoffEnabled !== false;
+  const threshold = Math.round(Number(snapshot?.autoHandoffThreshold));
+  autoHandoffThreshold = Number.isFinite(threshold) ? Math.max(50, Math.min(95, threshold)) : 75;
+  if (settingsAutoHandoff) settingsAutoHandoff.checked = autoHandoffEnabled;
+  if (!autoHandoffEnabled) cancelHandoffCountdown();
+}
+
+async function setAutoHandoffEnabledFromPopover(enabled) {
+  autoHandoffEnabled = enabled === true;
+  if (settingsAutoHandoff) settingsAutoHandoff.checked = autoHandoffEnabled;
+  if (!autoHandoffEnabled) cancelHandoffCountdown();
+  try {
+    if (window.qizi?.saveSettings) {
+      const result = await window.qizi.saveSettings({ autoHandoffEnabled });
+      if (result?.ok && result.snapshot) applyAutoHandoffSettings(result.snapshot);
+    }
+  } catch {
+    // ignore persistence errors; local toggle remains responsive
+  }
+}
+
+async function ensureArchiveSavedBeforeHandoff(targetSessionKey) {
+  try {
+    if (window.qizi?.loadHistory) {
+      const full = await window.qizi.loadHistory();
+      if (full?.ok && Array.isArray(full.messages) && full.messages.length > 0) {
+        const key = String(full.sessionKey || targetSessionKey).trim();
+        if (key === targetSessionKey) {
+          rememberReconciledHistory(
+            targetSessionKey,
+            syncedArchiveList(targetSessionKey, full.messages),
+          );
+        }
+      }
+    }
+  } catch {
+    // fallback to archiving in-memory completed messages
+  }
+  appendCompletedMessagesToArchive(
+    targetSessionKey,
+    messages.filter((m) => !m.streaming && !m.queued && m.kind !== 'tool'),
+  );
+  await flushMessageArchive(targetSessionKey);
+}
+
+async function executeSessionHandoff({ manual = false } = {}) {
+  if (handoffRunning || !window.qizi?.handoffSession) return;
+  const targetSessionKey = currentSessionKey;
+  if (!targetSessionKey || busy || isLocalOwnedActiveRun()) {
+    if (manual) setStatus('当前会话正在回复中，稍后再交接', 'error');
+    return;
+  }
+  cancelHandoffCountdown();
+  hideContextUsagePopup();
+  handoffRunning = true;
+  if (composerHandoffBarEl) {
+    composerHandoffBarEl.classList.add('is-running');
+    if (composerHandoffTextEl) composerHandoffTextEl.textContent = '正在存档历史并提炼新会话摘要…';
+    if (handoffNowBtn) handoffNowBtn.disabled = true;
+    if (handoffCancelBtn) handoffCancelBtn.disabled = true;
+    composerHandoffBarEl.hidden = false;
+  }
+  try {
+    await ensureArchiveSavedBeforeHandoff(targetSessionKey);
+    const result = await window.qizi.handoffSession({ sessionKey: targetSessionKey });
+    if (!result?.ok) {
+      setStatus(result?.error || '自动交接失败，原会话未改动', 'error');
+      handoffDismissedSignature = handoffStateSignature(targetSessionKey);
+      return;
+    }
+    handoffCooldownBySession.set(targetSessionKey, Date.now());
+    handoffDismissedSignature = '';
+    if (targetSessionKey === currentSessionKey) {
+      liveSessionSnapshots.delete(targetSessionKey);
+      lastSyncedHistorySignature = '';
+      // 先丢掉旧会话的内存气泡。其中没对上网关编号、仍标着待确认的用户消息
+      // 会在和新会话合并时被重新贴到末尾，看起来就像交接后留下两句旧话。
+      messages = [];
+      await syncHistoryFromGateway({ allowEmptyServer: true, force: true, freshSession: true });
+      liveSessionSnapshots.set(targetSessionKey, messages.slice());
+      await refreshSessionInfo();
+      setStatus('已开启新会话，旧聊天记录保留在历史窗口', 'ok');
+    }
+  } catch (err) {
+    setStatus(err?.message || '自动交接失败', 'error');
+    handoffDismissedSignature = handoffStateSignature(targetSessionKey);
+  } finally {
+    handoffRunning = false;
+    if (handoffNowBtn) handoffNowBtn.disabled = false;
+    if (handoffCancelBtn) handoffCancelBtn.disabled = false;
+    hideHandoffBar();
+  }
+}
+
+function maybeScheduleAutoHandoff(detail) {
+  if (!autoHandoffEnabled || !connected || handoffRunning) return;
+  if (busy || isLocalOwnedActiveRun() || pendingOutbound) return;
+  if (window.MeetingView?.isVisible?.()) return;
+  if (!currentSessionKey || !detail) return;
+  const used = detail.used;
+  const max = detail.max;
+  if (used == null || max == null || max <= 0) return;
+  const pct = detail.percent != null ? detail.percent : Math.min(100, Math.round((used / max) * 100));
+  if (pct < autoHandoffThreshold) {
+    if (handoffCountdownTimer && handoffCountdownSessionKey === currentSessionKey) {
+      cancelHandoffCountdown();
+    }
+    return;
+  }
+  if (String(inputEl?.value || '').trim()) return;
+  const lastAt = handoffCooldownBySession.get(currentSessionKey) || 0;
+  if (Date.now() - lastAt < 60_000) return;
+  const sig = handoffStateSignature(currentSessionKey);
+  if (sig === handoffDismissedSignature) return;
+  if (handoffCountdownTimer && handoffCountdownSessionKey === currentSessionKey) return;
+
+  cancelHandoffCountdown();
+  handoffCountdownSessionKey = currentSessionKey;
+  handoffCountdownLeft = 5;
+  const paintBar = () => {
+    if (composerHandoffTextEl) {
+      composerHandoffTextEl.textContent = `上下文已达 ${pct}% · ${handoffCountdownLeft} 秒后开启新会话（旧记录保留在历史中）`;
+    }
+  };
+  paintBar();
+  if (composerHandoffBarEl) {
+    composerHandoffBarEl.classList.remove('is-running');
+    composerHandoffBarEl.hidden = false;
+  }
+  maybePlayNewMessageSound({ gatewayRunId: `handoff-countdown:${sig}` });
+
+  handoffCountdownTimer = setInterval(() => {
+    if (
+      !autoHandoffEnabled
+      || !connected
+      || busy
+      || isLocalOwnedActiveRun()
+      || pendingOutbound
+      || window.MeetingView?.isVisible?.()
+      || handoffCountdownSessionKey !== currentSessionKey
+      || String(inputEl?.value || '').trim()
+    ) {
+      cancelHandoffCountdown();
+      return;
+    }
+    handoffCountdownLeft -= 1;
+    if (handoffCountdownLeft <= 0) {
+      void executeSessionHandoff({ manual: false });
+      return;
+    }
+    paintBar();
+  }, 1000);
+}
+
+if (handoffNowBtn) {
+  handoffNowBtn.addEventListener('click', () => {
+    void executeSessionHandoff({ manual: true });
+  });
+}
+if (handoffCancelBtn) {
+  handoffCancelBtn.addEventListener('click', () => {
+    cancelHandoffCountdown({ rememberDismiss: true });
+  });
+}
+if (inputEl) {
+  inputEl.addEventListener('input', () => {
+    if (handoffCountdownTimer && String(inputEl.value || '').trim()) {
+      cancelHandoffCountdown();
+    }
+  });
+}
 
 function formatContextTokens(value) {
   if (value == null || !Number.isFinite(Number(value))) return '—';
@@ -5368,6 +5652,36 @@ function appendContextStat(list, label, value) {
   list.appendChild(item);
 }
 
+function appendContextHandoffControls(hasWindow) {
+  if (!contextUsagePopover) return;
+  const handoffBox = document.createElement('div');
+  handoffBox.className = 'context-usage-handoff';
+  const toggleLabel = document.createElement('label');
+  toggleLabel.className = 'context-usage-toggle';
+  const toggleText = document.createElement('span');
+  toggleText.textContent = `空闲自动交接新会话（≥${autoHandoffThreshold}%）`;
+  const toggleInput = document.createElement('input');
+  toggleInput.type = 'checkbox';
+  toggleInput.checked = autoHandoffEnabled;
+  toggleInput.addEventListener('change', () => {
+    void setAutoHandoffEnabledFromPopover(toggleInput.checked);
+  });
+  toggleLabel.append(toggleText, toggleInput);
+  handoffBox.append(toggleLabel);
+  if (hasWindow) {
+    const handoffBtn = document.createElement('button');
+    handoffBtn.type = 'button';
+    handoffBtn.className = 'context-usage-handoff-btn';
+    handoffBtn.textContent = handoffRunning ? '正在交接新会话…' : '立即提炼摘要并开新会话';
+    handoffBtn.disabled = handoffRunning || busy || isLocalOwnedActiveRun() || !connected;
+    handoffBtn.addEventListener('click', () => {
+      void executeSessionHandoff({ manual: true });
+    });
+    handoffBox.append(handoffBtn);
+  }
+  contextUsagePopover.appendChild(handoffBox);
+}
+
 function renderContextUsagePopover(detail) {
   if (!contextUsagePopover) return;
   contextUsagePopover.innerHTML = '';
@@ -5376,6 +5690,7 @@ function renderContextUsagePopover(detail) {
     empty.className = 'context-usage-empty';
     empty.textContent = '还没有上下文用量。';
     contextUsagePopover.appendChild(empty);
+    appendContextHandoffControls(false);
     return;
   }
   const pct = detail.percent != null
@@ -5437,6 +5752,7 @@ function renderContextUsagePopover(detail) {
     }
     contextUsagePopover.appendChild(costStats);
   }
+  appendContextHandoffControls(true);
 }
 
 function updateContextMeter(detail = {}) {
@@ -5450,7 +5766,8 @@ function updateContextMeter(detail = {}) {
     : 0;
   contextRingFill.style.strokeDasharray = CONTEXT_RING_CIRCUMFERENCE.toFixed(2);
   contextRingFill.style.strokeDashoffset = (CONTEXT_RING_CIRCUMFERENCE * (1 - pct / 100)).toFixed(2);
-  contextMeter.classList.toggle('is-warning', hasWindow && pct >= 85);
+  contextMeter.classList.toggle('is-elevated', hasWindow && pct >= 55 && pct < autoHandoffThreshold);
+  contextMeter.classList.toggle('is-warning', hasWindow && pct >= autoHandoffThreshold);
   const approx = detail.fresh === false ? '约 ' : '';
   const summary = hasWindow
     ? `上下文窗口 ${approx}${formatContextTokens(used)} / ${formatContextTokens(max)}，${approx}${pct}%`
@@ -5458,6 +5775,7 @@ function updateContextMeter(detail = {}) {
   contextRingBtn.title = summary;
   contextRingBtn.setAttribute('aria-label', summary);
   if (contextUsagePopover && !contextUsagePopover.hidden) renderContextUsagePopover(detail);
+  maybeScheduleAutoHandoff(detail);
 }
 
 function hideContextUsagePopup() {
@@ -5773,13 +6091,12 @@ function applyCachedAgentChrome(agentId) {
 function showSessionMessages(sessionKey) {
   const parked = liveSessionSnapshots.get(sessionKey);
   liveSessionSnapshots.delete(sessionKey);
+  if (Array.isArray(parked)) {
+    messages = parked.slice();
+    return;
+  }
   // 此时 currentSessionKey 已经是下一本，内存里的 messages 仍是上一本。只读这一本的存档。
   messages = finalizeHistoryMessages(readRawStoredMessagesForSession(sessionKey));
-  if (!parked) return;
-  const streaming = parked.filter((message) => (
-    message?.streaming && !isKnownInHistory(message, messages)
-  ));
-  if (streaming.length > 0) messages = messages.concat(streaming);
 }
 
 function assistantTextCovers(shown, incoming) {
@@ -5859,6 +6176,7 @@ function adoptBackgroundRun(summary) {
 }
 
 async function switchToAgent(agentId) {
+  cancelHandoffCountdown();
   if (window.MeetingView?.isVisible?.()) {
     window.MeetingView.leaveView();
   }
@@ -7152,6 +7470,7 @@ function applyAgentLifecycle(payload) {
 function setBusy(value) {
   const wasBusy = busy;
   busy = value;
+  if (value) cancelHandoffCountdown();
   updateComposerSendBtn();
   if (value) startRunActivity({ reset: !wasBusy && !runActivityTimer });
   else {
@@ -7798,7 +8117,10 @@ window.qizi.onChatDone((runId, payload) => {
     replace: payload?.replace === true,
   });
   setTimeout(() => {
-    if (!busy) void syncHistoryFromGateway();
+    if (!busy) {
+      void syncHistoryFromGateway();
+      void refreshSessionInfo();
+    }
   }, 0);
 });
 
@@ -8630,6 +8952,13 @@ inputEl.addEventListener('paste', async (e) => {
   if (added > 0) inputEl.focus();
 });
 
+if (window.qizi?.onAppSettings) {
+  window.qizi.onAppSettings((snapshot) => {
+    applyMessageSoundSettings(snapshot);
+    applyAutoHandoffSettings(snapshot);
+  });
+}
+
 (async function bootstrap() {
   applyLocalDebugMode(debugMode);
   try {
@@ -8637,6 +8966,7 @@ inputEl.addEventListener('paste', async (e) => {
       const snapshot = await window.qizi.getSettings();
       applyMessageSoundSettings(snapshot);
       conciseMessages = snapshot?.conciseMessages !== false;
+      applyAutoHandoffSettings(snapshot);
       applySendShortcut(snapshot?.sendShortcut);
     }
     if (window.qizi.getDebugMode) {
@@ -9700,6 +10030,7 @@ async function populateSettingsForm() {
   if (settingsShowMainOnLaunch) settingsShowMainOnLaunch.checked = snapshot.showMainOnLaunch !== false;
   if (settingsConciseMessages) settingsConciseMessages.checked = snapshot.conciseMessages !== false;
   conciseMessages = snapshot.conciseMessages !== false;
+  applyAutoHandoffSettings(snapshot);
   applyMessageSoundSettings(snapshot);
   applySendShortcut(snapshot?.sendShortcut);
   draftSendShortcut = sendShortcut;
@@ -9755,6 +10086,7 @@ async function saveSettingsFromForm() {
       launchAtLogin: settingsLaunchAtLogin?.checked === true,
       showMainOnLaunch: settingsShowMainOnLaunch?.checked !== false,
       conciseMessages: settingsConciseMessages?.checked !== false,
+      autoHandoffEnabled: settingsAutoHandoff?.checked !== false,
       messageSoundEnabled: settingsMessageSound?.checked === true,
       messageSoundId: settingsMessageSoundSelect?.value || MESSAGE_SOUNDS[0].id,
       sendShortcut: draftSendShortcut,
@@ -9766,6 +10098,7 @@ async function saveSettingsFromForm() {
     applyMessageSoundSettings(result.snapshot);
     applySendShortcut(result.snapshot?.sendShortcut);
     conciseMessages = result.snapshot?.conciseMessages !== false;
+    applyAutoHandoffSettings(result.snapshot);
     closeSettingsModal();
     lastSyncedHistorySignature = '';
     await checkConnection();

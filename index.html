@@ -76,6 +76,14 @@
     </section>
     <footer class="composer" id="composer">
       <div class="composer-resize" id="composer-resize"></div>
+      <div class="composer-handoff-bar" id="composer-handoff-bar" hidden role="status" aria-live="polite">
+        <span class="composer-handoff-dot" aria-hidden="true"></span>
+        <span class="composer-handoff-text" id="composer-handoff-text"></span>
+        <div class="composer-handoff-actions">
+          <button type="button" class="composer-handoff-btn composer-handoff-btn-primary" id="handoff-now-btn">立即</button>
+          <button type="button" class="composer-handoff-btn" id="handoff-cancel-btn">取消</button>
+        </div>
+      </div>
       <div class="composer-body" id="composer-body">
       <div class="composer-tools">
         <div class="composer-tools-left">
@@ -394,6 +402,13 @@
             <span class="settings-check-line">
               <span>只显示精简消息</span>
               <span class="settings-check-note">关闭后将显示全部openclaw输出消息</span>
+            </span>
+          </label>
+          <label class="settings-check" for="settings-auto-handoff">
+            <input type="checkbox" id="settings-auto-handoff" checked>
+            <span class="settings-check-line">
+              <span>上下文偏高时自动交接新会话</span>
+              <span class="settings-check-note">空闲且达 75% 时倒数 5 秒开启新会话</span>
             </span>
           </label>
           <div class="settings-sound-row">

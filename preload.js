@@ -121,6 +121,12 @@ contextBridge.exposeInMainWorld('qizi', {
   listModels: () => ipcRenderer.invoke('openclaw:models:list'),
   getCurrentModel: () => ipcRenderer.invoke('openclaw:models:current'),
   getSessionInfo: () => ipcRenderer.invoke('openclaw:session:info'),
+  handoffSession: (payload) => ipcRenderer.invoke('openclaw:session:handoff', payload),
+  onAppSettings: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('openclaw:app-settings', handler);
+    return () => ipcRenderer.removeListener('openclaw:app-settings', handler);
+  },
   setModel: (qualifiedModel) => ipcRenderer.invoke('openclaw:models:set', qualifiedModel),
   getSessionControls: () => ipcRenderer.invoke('openclaw:session:controls'),
   patchSessionControls: (payload) => ipcRenderer.invoke('openclaw:session:controls:patch', payload),

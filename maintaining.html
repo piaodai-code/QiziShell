@@ -38,6 +38,14 @@
     </section>
     <footer class="composer" id="composer">
       <div class="composer-resize" id="composer-resize"></div>
+      <div class="composer-handoff-bar" id="composer-handoff-bar" hidden role="status" aria-live="polite">
+        <span class="composer-handoff-dot" aria-hidden="true"></span>
+        <span class="composer-handoff-text" id="composer-handoff-text"></span>
+        <div class="composer-handoff-actions">
+          <button type="button" class="composer-handoff-btn composer-handoff-btn-primary" id="handoff-now-btn">立即</button>
+          <button type="button" class="composer-handoff-btn" id="handoff-cancel-btn">取消</button>
+        </div>
+      </div>
       <div class="hermes-activity" id="hermes-activity" hidden>
         <span class="hermes-activity-main">Working</span>
         <span class="hermes-activity-time" id="hermes-activity-time"></span>
@@ -80,6 +88,15 @@
             <img src="assets/icons/token-wallet.png" alt="" aria-hidden="true">
             <span>Token</span>
           </button>
+        </div>
+        <div class="context-usage" id="context-meter">
+          <button type="button" class="context-ring" id="context-ring-btn" title="上下文用量" aria-label="上下文用量" aria-haspopup="dialog" aria-expanded="false">
+            <svg class="context-ring-dial" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+              <circle class="context-ring-track" cx="8" cy="8" r="6.5"></circle>
+              <circle class="context-ring-fill" id="context-ring-fill" cx="8" cy="8" r="6.5"></circle>
+            </svg>
+          </button>
+          <div class="context-usage-popover" id="context-usage-popover" hidden role="dialog" aria-label="上下文用量详情"></div>
         </div>
       </div>
       <div class="composer-multiselect" id="composer-multiselect" hidden>

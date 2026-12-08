@@ -18,6 +18,9 @@
     "test:keepalive-client": "node scripts/keepalive-client-smoke.js",
     "test:keepalive-server": "node keepalive-server/test/smoke.js",
     "test:keepalive-window": "electron scripts/keepalive-window-smoke.js",
+    "lint": "eslint .",
+    "test:history-archive": "node scripts/history-archive-reset-smoke.js",
+    "test": "node scripts/run-tests.js",
     "pack:keepalive-server": "bash scripts/pack-keepalive-server.sh",
     "build:editor": "esbuild scripts/codemirror-entry.js --bundle --format=iife --global-name=QiziMarkdownEditor --outfile=vendor/codemirror-markdown.js"
   },
@@ -131,7 +134,9 @@
     "codemirror": "^6.0.2",
     "electron": "^42.3.3",
     "electron-builder": "^26.8.1",
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "eslint": "^9.39.5",
+    "globals": "^17.15.0"
   },
   "dependencies": {
     "dompurify": "^3.4.9",

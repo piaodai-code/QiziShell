@@ -36,6 +36,9 @@ contextBridge.exposeInMainWorld('maintaining', {
   testConnection: (payload) => ipcRenderer.invoke('hermes:test', payload),
   send: (payload) => ipcRenderer.invoke('hermes:send', payload),
   abort: () => ipcRenderer.invoke('hermes:abort'),
+  context: () => ipcRenderer.invoke('hermes:context'),
+  handoff: () => ipcRenderer.invoke('hermes:handoff'),
+  patchSettings: (payload) => ipcRenderer.invoke('hermes:settings:patch', payload),
   respond: (payload) => ipcRenderer.invoke('hermes:respond', payload),
   captureScreenshot: () => ipcRenderer.invoke('hermes:screenshot'),
   pickImages: () => ipcRenderer.invoke('hermes:pick-images'),
@@ -75,5 +78,15 @@ contextBridge.exposeInMainWorld('maintaining', {
     const handler = (_event, payload) => callback(payload);
     ipcRenderer.on('hermes:activity', handler);
     return () => ipcRenderer.removeListener('hermes:activity', handler);
+  },
+  onContext: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('hermes:context', handler);
+    return () => ipcRenderer.removeListener('hermes:context', handler);
+  },
+  onAppSettings: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('hermes:app-settings', handler);
+    return () => ipcRenderer.removeListener('hermes:app-settings', handler);
   },
 });

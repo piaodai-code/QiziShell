@@ -294,6 +294,7 @@ function renderHistoryMessages(context, messages, options = {}) {
 
 async function renderHistory(context) {
   const generation = ++renderGeneration;
+  const previousKey = historyContext?.sessionKey || '';
   historyContext = context || historyContext;
   const sessionKey = historyContext?.sessionKey || '';
   clearHistoryMultiSelect();
@@ -307,7 +308,8 @@ async function renderHistory(context) {
     return;
   }
 
-  if (messagesEl) {
+  const keepShown = displayedMessages.length > 0 && previousKey === sessionKey;
+  if (messagesEl && !keepShown) {
     messagesEl.innerHTML = '<div class="msg-hint">加载中…</div>';
   }
 
@@ -316,6 +318,7 @@ async function renderHistory(context) {
 
   const messages = prepareMessagesForDisplay(saved);
   if (!messages.length && messagesEl) {
+    if (keepShown) return;
     displayedMessages = [];
     hideHistoryContextMenu();
     messagesEl.classList.remove('is-multiselect');
@@ -324,7 +327,11 @@ async function renderHistory(context) {
     renderHeader(historyContext);
     return;
   }
-  renderHistoryMessages(historyContext, messages);
+  renderHistoryMessages(
+    historyContext,
+    messages,
+    keepShown ? { preserveScroll: true, preserveSearch: true } : {},
+  );
 }
 
 function escapeRegExp(input) {

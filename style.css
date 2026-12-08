@@ -887,6 +887,70 @@ body.meeting-mode .composer {
   transform: translate(-50%, -50%);
   width: 30px; height: 3px; border-top: 1px solid #bbb;
 }
+.composer-handoff-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  margin: 6px 18px 0;
+  padding: 5px 8px 5px 11px;
+  background: var(--bubble-bg);
+  border: 1px solid #e5e5e8;
+  border-radius: 10px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  flex-shrink: 0;
+}
+.composer-handoff-bar[hidden] { display: none !important; }
+.composer-handoff-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #c2410c;
+  flex-shrink: 0;
+}
+.composer-handoff-bar.is-running .composer-handoff-dot {
+  background: var(--accent);
+}
+.composer-handoff-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.3;
+  color: #333;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+.composer-handoff-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.composer-handoff-btn {
+  border: none;
+  border-radius: 6px;
+  height: 22px;
+  padding: 0 10px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  background: #f0f0f0;
+  color: #333;
+  cursor: pointer;
+}
+.composer-handoff-btn:hover:not(:disabled) { background: #e4e4e4; }
+.composer-handoff-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.composer-handoff-btn-primary {
+  background: var(--accent);
+  color: #fff;
+}
+.composer-handoff-btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
 .composer-tools {
   display: flex; align-items: center; gap: 8px; padding: 8px 18px 6px; border-bottom: none;
   flex-shrink: 0; position: relative; z-index: 3; background: transparent;
@@ -965,6 +1029,7 @@ body.meeting-mode .composer {
   align-items: center;
   color: #6a6a6a;
 }
+.context-usage.is-elevated { color: #b45309; }
 .context-usage.is-warning { color: #c2410c; }
 .context-ring {
   width: 24px;
@@ -1047,6 +1112,7 @@ body.meeting-mode .composer {
   border-radius: inherit;
   background: #5c5c5c;
 }
+.context-usage.is-elevated .context-usage-bar span { background: #b45309; }
 .context-usage.is-warning .context-usage-bar span { background: #c2410c; }
 .context-usage-section {
   border-top: 1px solid #ececec;
@@ -1081,6 +1147,46 @@ body.meeting-mode .composer {
 .context-usage-empty {
   font-size: 12px;
   color: #8a8a8a;
+}
+.context-usage-handoff {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #ececec;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.context-usage-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: #333;
+  cursor: pointer;
+}
+.context-usage-toggle input {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.context-usage-handoff-btn {
+  width: 100%;
+  border: none;
+  border-radius: 8px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: #333;
+  background: #f0f0f0;
+  cursor: pointer;
+}
+.context-usage-handoff-btn:hover:not(:disabled) { background: #e4e4e4; }
+.context-usage-handoff-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 .composer-session-tools {
   display: flex;

@@ -1262,6 +1262,7 @@
       inputHistoryIndex = -1;
       inputHistoryDraft = '';
     }
+    if (handoffCountdownTimer && String(inputEl.value || '').trim()) cancelHandoffCountdown();
     syncSendButton();
   });
   inputEl.addEventListener('keydown', (event) => {
@@ -1440,6 +1441,9 @@
   document.addEventListener('click', (event) => {
     if (!attachPopup.hidden && !event.target.closest('.attach-picker-wrap')) hideAttach();
     if (!contextMenuEl.hidden && !event.target.closest('#msg-context-menu')) hideContextMenu();
+    if (contextUsagePopover && !contextUsagePopover.hidden && !event.target.closest('.context-usage')) {
+      hideContextUsagePopup();
+    }
   });
 
   let dragCounter = 0;
@@ -1569,11 +1573,390 @@
       hideContextMenu();
       return;
     }
+    if (contextUsagePopover && !contextUsagePopover.hidden) {
+      hideContextUsagePopup();
+      return;
+    }
     if (!imgModal.hidden) {
       imgModal.hidden = true;
       imgModalImg.src = '';
     }
   });
+
+  const contextMeter = document.getElementById('context-meter');
+  const contextRingBtn = document.getElementById('context-ring-btn');
+  const contextRingFill = document.getElementById('context-ring-fill');
+  const contextUsagePopover = document.getElementById('context-usage-popover');
+  const composerHandoffBarEl = document.getElementById('composer-handoff-bar');
+  const composerHandoffTextEl = document.getElementById('composer-handoff-text');
+  const handoffNowBtn = document.getElementById('handoff-now-btn');
+  const handoffCancelBtn = document.getElementById('handoff-cancel-btn');
+  const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * 6.5;
+  const MESSAGE_SOUNDS = [
+    { id: '日历铃声.mp3', file: 'assets/sounds/日历铃声.mp3' },
+    { id: '明亮音调.mp3', file: 'assets/sounds/明亮音调.mp3' },
+    { id: '水滴音.mp3', file: 'assets/sounds/水滴音.mp3' },
+  ];
+  let autoHandoffEnabled = true;
+  let autoHandoffThreshold = 75;
+  let messageSoundEnabled = false;
+  let messageSoundId = MESSAGE_SOUNDS[0].id;
+  let contextUsageDetail = null;
+  let handoffCountdownTimer = null;
+  let handoffCountdownLeft = 0;
+  let handoffRunning = false;
+  let handoffDismissedSignature = '';
+  let handoffCooldownAt = 0;
+  const soundedHandoffIds = new Set();
+
+  function normalizeMessageSoundId(value) {
+    const id = String(value || '').trim();
+    return MESSAGE_SOUNDS.some((sound) => sound.id === id) ? id : MESSAGE_SOUNDS[0].id;
+  }
+
+  function applyAppSettings(snapshot) {
+    autoHandoffEnabled = snapshot?.autoHandoffEnabled !== false;
+    const threshold = Math.round(Number(snapshot?.autoHandoffThreshold));
+    autoHandoffThreshold = Number.isFinite(threshold) ? Math.max(50, Math.min(95, threshold)) : 75;
+    messageSoundEnabled = snapshot?.messageSoundEnabled === true;
+    messageSoundId = normalizeMessageSoundId(snapshot?.messageSoundId);
+    if (!autoHandoffEnabled) cancelHandoffCountdown();
+    if (contextUsagePopover && !contextUsagePopover.hidden) renderContextUsagePopover(contextUsageDetail);
+  }
+
+  function playHandoffSound(signature) {
+    if (!messageSoundEnabled) return;
+    const id = `handoff-countdown:${signature}`;
+    if (soundedHandoffIds.has(id)) return;
+    soundedHandoffIds.add(id);
+    const sound = MESSAGE_SOUNDS.find((entry) => entry.id === messageSoundId) || MESSAGE_SOUNDS[0];
+    try {
+      const audio = new Audio(sound.file);
+      audio.loop = false;
+      void audio.play();
+    } catch {
+      // 系统拒绝播放时保持静默
+    }
+  }
+
+  function formatContextTokens(value) {
+    if (value == null || !Number.isFinite(Number(value))) return '—';
+    const tokens = Math.max(0, Number(value));
+    if (tokens < 1000) return String(Math.round(tokens));
+    if (tokens < 1_000_000) {
+      const thousands = (tokens / 1000).toFixed(1).replace(/\.0$/, '');
+      if (Number(thousands) < 1000) return `${thousands}k`;
+    }
+    return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, '')}m`;
+  }
+
+  function formatContextUsd(value) {
+    if (value == null || !Number.isFinite(Number(value))) return null;
+    const amount = Number(value);
+    const abs = Math.abs(amount);
+    if (abs === 0) return '$0.00';
+    if (abs >= 1) {
+      return new Intl.NumberFormat('en-US', {
+        style: 'currency',
+        currency: 'USD',
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      }).format(amount);
+    }
+    if (abs >= 0.01) return `$${amount.toFixed(3)}`;
+    return `$${amount.toFixed(4)}`;
+  }
+
+  function appendContextStat(list, label, value) {
+    if (value == null || value === '') return;
+    const item = document.createElement('div');
+    item.className = 'context-usage-stat';
+    const name = document.createElement('dt');
+    name.textContent = label;
+    const number = document.createElement('dd');
+    number.textContent = value;
+    item.appendChild(name);
+    item.appendChild(number);
+    list.appendChild(item);
+  }
+
+  function hideHandoffBar() {
+    if (!composerHandoffBarEl) return;
+    composerHandoffBarEl.hidden = true;
+    composerHandoffBarEl.classList.remove('is-running');
+  }
+
+  function handoffStateSignature() {
+    const last = messages[messages.length - 1];
+    return `${messages.length}:${last?.text?.length || 0}`;
+  }
+
+  function cancelHandoffCountdown({ rememberDismiss = false } = {}) {
+    if (handoffCountdownTimer) {
+      clearInterval(handoffCountdownTimer);
+      handoffCountdownTimer = null;
+    }
+    handoffCountdownLeft = 0;
+    if (rememberDismiss) handoffDismissedSignature = handoffStateSignature();
+    if (!handoffRunning) hideHandoffBar();
+  }
+
+  function appendContextHandoffControls(hasWindow) {
+    if (!contextUsagePopover) return;
+    const handoffBox = document.createElement('div');
+    handoffBox.className = 'context-usage-handoff';
+    const toggleLabel = document.createElement('label');
+    toggleLabel.className = 'context-usage-toggle';
+    const toggleText = document.createElement('span');
+    toggleText.textContent = `空闲自动交接新会话（≥${autoHandoffThreshold}%）`;
+    const toggleInput = document.createElement('input');
+    toggleInput.type = 'checkbox';
+    toggleInput.checked = autoHandoffEnabled;
+    toggleInput.addEventListener('change', () => {
+      autoHandoffEnabled = toggleInput.checked === true;
+      if (!autoHandoffEnabled) cancelHandoffCountdown();
+      void window.maintaining.patchSettings({ autoHandoffEnabled });
+    });
+    toggleLabel.append(toggleText, toggleInput);
+    handoffBox.append(toggleLabel);
+    if (hasWindow) {
+      const handoffBtn = document.createElement('button');
+      handoffBtn.type = 'button';
+      handoffBtn.className = 'context-usage-handoff-btn';
+      handoffBtn.textContent = handoffRunning ? '正在交接新会话…' : '立即提炼摘要并开新会话';
+      handoffBtn.disabled = handoffRunning || busy || !connected || requests.length > 0;
+      handoffBtn.addEventListener('click', () => {
+        void executeSessionHandoff({ manual: true });
+      });
+      handoffBox.append(handoffBtn);
+    }
+    contextUsagePopover.appendChild(handoffBox);
+  }
+
+  function renderContextUsagePopover(detail) {
+    if (!contextUsagePopover) return;
+    contextUsagePopover.innerHTML = '';
+    const max = Number(detail?.max);
+    const windowMax = Number.isFinite(max) && max > 0 ? max : 131072;
+    const usedNumber = Number(detail?.used);
+    const used = Number.isFinite(usedNumber) ? usedNumber : 0;
+    detail = {
+      ...(detail || {}),
+      used,
+      max: windowMax,
+      input: Number.isFinite(Number(detail?.input)) ? Number(detail.input) : 0,
+      output: Number.isFinite(Number(detail?.output)) ? Number(detail.output) : 0,
+    };
+    const pct = detail.percent != null
+      ? detail.percent
+      : Math.min(100, Math.round((detail.used / detail.max) * 100));
+    const approx = detail.fresh === false ? '~' : '';
+    const header = document.createElement('div');
+    header.className = 'context-usage-header';
+    const title = document.createElement('span');
+    title.className = 'context-usage-title';
+    title.textContent = '上下文窗口';
+    const value = document.createElement('strong');
+    value.className = 'context-usage-value';
+    value.textContent = `${approx}${formatContextTokens(detail.used)} / ${formatContextTokens(detail.max)} · ${approx}${pct}%`;
+    header.append(title, value);
+    contextUsagePopover.appendChild(header);
+
+    const bar = document.createElement('div');
+    bar.className = 'context-usage-bar';
+    bar.setAttribute('role', 'progressbar');
+    bar.setAttribute('aria-valuemin', '0');
+    bar.setAttribute('aria-valuemax', '100');
+    bar.setAttribute('aria-valuenow', String(pct));
+    bar.setAttribute('aria-label', '上下文窗口');
+    const fill = document.createElement('span');
+    fill.style.width = `${pct}%`;
+    bar.appendChild(fill);
+    contextUsagePopover.appendChild(bar);
+
+    const runLabel = document.createElement('div');
+    runLabel.className = 'context-usage-section';
+    runLabel.textContent = '最近一次运行的词元数';
+    contextUsagePopover.appendChild(runLabel);
+    const runStats = document.createElement('dl');
+    runStats.className = 'context-usage-stats';
+    appendContextStat(runStats, '输入', formatContextTokens(detail.input));
+    appendContextStat(runStats, '输出', formatContextTokens(detail.output));
+    const costText = formatContextUsd(detail.cost);
+    if (costText) appendContextStat(runStats, '预估费用', costText);
+    contextUsagePopover.appendChild(runStats);
+    appendContextHandoffControls(true);
+  }
+
+  function hideContextUsagePopup() {
+    if (!contextUsagePopover) return;
+    contextUsagePopover.hidden = true;
+    contextUsagePopover.innerHTML = '';
+    if (contextRingBtn) {
+      contextRingBtn.classList.remove('open');
+      contextRingBtn.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  function showContextUsagePopup() {
+    if (!contextUsagePopover || !contextRingBtn) return;
+    if (!contextUsagePopover.hidden) {
+      hideContextUsagePopup();
+      return;
+    }
+    hideAttach();
+    renderContextUsagePopover(contextUsageDetail);
+    contextUsagePopover.hidden = false;
+    contextRingBtn.classList.add('open');
+    contextRingBtn.setAttribute('aria-expanded', 'true');
+  }
+
+  function updateContextMeter(detail = {}) {
+    contextUsageDetail = detail;
+    if (!contextMeter || !contextRingFill || !contextRingBtn) return;
+    const used = detail.used;
+    const max = detail.max;
+    const hasWindow = used != null && max != null && max > 0;
+    const pct = hasWindow
+      ? (detail.percent != null ? detail.percent : Math.min(100, Math.round((used / max) * 100)))
+      : 0;
+    contextRingFill.style.strokeDasharray = CONTEXT_RING_CIRCUMFERENCE.toFixed(2);
+    contextRingFill.style.strokeDashoffset = (CONTEXT_RING_CIRCUMFERENCE * (1 - pct / 100)).toFixed(2);
+    contextMeter.classList.toggle('is-elevated', hasWindow && pct >= 55 && pct < autoHandoffThreshold);
+    contextMeter.classList.toggle('is-warning', hasWindow && pct >= autoHandoffThreshold);
+    const approx = detail.fresh === false ? '约 ' : '';
+    const summary = hasWindow
+      ? `上下文窗口 ${approx}${formatContextTokens(used)} / ${formatContextTokens(max)}，${approx}${pct}%`
+      : '上下文用量';
+    contextRingBtn.title = summary;
+    contextRingBtn.setAttribute('aria-label', summary);
+    if (contextUsagePopover && !contextUsagePopover.hidden) renderContextUsagePopover(detail);
+    maybeScheduleAutoHandoff(detail);
+  }
+
+  async function executeSessionHandoff({ manual = false } = {}) {
+    if (handoffRunning || !window.maintaining?.handoff) return;
+    if (!connected || busy || requests.length > 0) {
+      if (manual) setStatus('当前会话正在回复中，稍后再交接', 'error');
+      return;
+    }
+    cancelHandoffCountdown();
+    hideContextUsagePopup();
+    handoffRunning = true;
+    if (composerHandoffBarEl) {
+      composerHandoffBarEl.classList.add('is-running');
+      if (composerHandoffTextEl) composerHandoffTextEl.textContent = '正在存档历史并提炼新会话摘要…';
+      if (handoffNowBtn) handoffNowBtn.disabled = true;
+      if (handoffCancelBtn) handoffCancelBtn.disabled = true;
+      composerHandoffBarEl.hidden = false;
+    }
+    try {
+      const result = await window.maintaining.handoff();
+      if (!result?.ok) {
+        setStatus(result?.error || '自动交接失败，原会话未改动', 'error');
+        handoffDismissedSignature = handoffStateSignature();
+        return;
+      }
+      handoffCooldownAt = Date.now();
+      handoffDismissedSignature = '';
+      setStatus('已开启新会话，旧聊天记录保留在历史窗口', 'ok');
+    } catch (err) {
+      setStatus(err?.message || '自动交接失败', 'error');
+      handoffDismissedSignature = handoffStateSignature();
+    } finally {
+      handoffRunning = false;
+      if (handoffNowBtn) handoffNowBtn.disabled = false;
+      if (handoffCancelBtn) handoffCancelBtn.disabled = false;
+      hideHandoffBar();
+    }
+  }
+
+  function maybeScheduleAutoHandoff(detail) {
+    if (!autoHandoffEnabled || !connected || handoffRunning) return;
+    if (busy || requests.length > 0) return;
+    if (!detail) return;
+    const used = detail.used;
+    const max = detail.max;
+    if (used == null || max == null || max <= 0) return;
+    const pct = detail.percent != null ? detail.percent : Math.min(100, Math.round((used / max) * 100));
+    if (pct < autoHandoffThreshold) {
+      if (handoffCountdownTimer) cancelHandoffCountdown();
+      return;
+    }
+    if (String(inputEl?.value || '').trim()) return;
+    if (Date.now() - handoffCooldownAt < 60_000) return;
+    const sig = handoffStateSignature();
+    if (sig === handoffDismissedSignature) return;
+    if (handoffCountdownTimer) return;
+
+    cancelHandoffCountdown();
+    handoffCountdownLeft = 5;
+    const paintBar = () => {
+      if (composerHandoffTextEl) {
+        composerHandoffTextEl.textContent = `上下文已达 ${pct}% · ${handoffCountdownLeft} 秒后开启新会话（旧记录保留在历史中）`;
+      }
+    };
+    paintBar();
+    if (composerHandoffBarEl) {
+      composerHandoffBarEl.classList.remove('is-running');
+      composerHandoffBarEl.hidden = false;
+    }
+    playHandoffSound(sig);
+    handoffCountdownTimer = setInterval(() => {
+      if (
+        !autoHandoffEnabled
+        || !connected
+        || busy
+        || requests.length > 0
+        || String(inputEl?.value || '').trim()
+      ) {
+        cancelHandoffCountdown();
+        return;
+      }
+      handoffCountdownLeft -= 1;
+      if (handoffCountdownLeft <= 0) {
+        void executeSessionHandoff({ manual: false });
+        return;
+      }
+      paintBar();
+    }, 1000);
+  }
+
+  async function refreshContextUsage() {
+    if (!connected || !window.maintaining?.context) return;
+    try {
+      const result = await window.maintaining.context();
+      if (result?.ok && result.context) updateContextMeter(result.context);
+    } catch {
+      // 用量暂时读不到时保留圆环上一次的刻度
+    }
+  }
+
+  if (contextRingBtn) {
+    contextRingBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      showContextUsagePopup();
+    });
+  }
+  if (handoffNowBtn) {
+    handoffNowBtn.addEventListener('click', () => {
+      void executeSessionHandoff({ manual: true });
+    });
+  }
+  if (handoffCancelBtn) {
+    handoffCancelBtn.addEventListener('click', () => {
+      cancelHandoffCountdown({ rememberDismiss: true });
+    });
+  }
+  window.maintaining.onContext((detail) => {
+    if (detail) updateContextMeter(detail);
+  });
+  window.maintaining.onAppSettings((snapshot) => {
+    applyAppSettings(snapshot);
+  });
+  setInterval(() => {
+    void refreshContextUsage();
+  }, 8000);
 
   window.maintaining.onStatus((payload) => {
     if (payload?.text) setStatus(payload.text, payload.kind);
@@ -1626,6 +2009,7 @@
     render();
     syncSendButton();
     flushQueuedSend();
+    void refreshContextUsage();
   });
   window.maintaining.onTurnError((payload) => {
     const last = messages[messages.length - 1];
@@ -1651,6 +2035,7 @@
 
   window.maintaining.boot().then((result) => {
     applySendShortcut(result?.sendShortcut);
+    applyAppSettings(result);
     fillCredentials(result?.credentials);
     if (Array.isArray(result?.messages) && result.messages.length) replaceHistory(result.messages);
     connected = Boolean(result?.connected);

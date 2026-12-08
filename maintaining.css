@@ -325,6 +325,11 @@ body,
   padding: 0 18px 16px;
 }
 
+#composer .composer-handoff-bar {
+  margin-left: 0;
+  margin-right: 0;
+}
+
 #composer .composer-tools {
   border-bottom: none;
   padding: 0 0 6px;
@@ -332,6 +337,7 @@ body,
 }
 
 #composer .composer-input-wrap {
+  margin: 0;
   background: #fff;
   border: 1px solid #dedee4;
   border-radius: 14px;
@@ -340,4 +346,17 @@ body,
 
 #composer textarea {
   background: transparent;
+  height: calc(90px + 6mm);
+  min-height: calc(90px + 6mm);
+}
+
+#composer .composer-md {
+  height: calc(90px + 6mm);
+  min-height: calc(90px + 6mm);
+}
+
+#composer.composer--resized textarea,
+#composer.composer--resized .composer-md {
+  height: auto;
+  min-height: 0;
 }

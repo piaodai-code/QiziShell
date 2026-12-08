@@ -1362,6 +1362,12 @@ function normalizeSendShortcut(value) {
   return [...order.filter((mod) => mods.includes(mod)), key].join('+');
 }
 
+function normalizeAutoHandoffThreshold(value) {
+  const num = Math.round(Number(value));
+  if (!Number.isFinite(num)) return 75;
+  return Math.max(50, Math.min(95, num));
+}
+
 function loadShellSettings() {
   try {
     const parsed = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
@@ -1373,6 +1379,8 @@ function loadShellSettings() {
       messageSoundEnabled: parsed.messageSoundEnabled === true,
       messageSoundId: normalizeMessageSoundId(parsed.messageSoundId),
       conciseMessages: parsed.conciseMessages !== false,
+      autoHandoffEnabled: parsed.autoHandoffEnabled !== false,
+      autoHandoffThreshold: normalizeAutoHandoffThreshold(parsed.autoHandoffThreshold),
       sendShortcut: normalizeSendShortcut(parsed.sendShortcut),
       tokenless: parsed.tokenless === true,
       debugMode: normalizeDebugMode(parsed.debugMode),
@@ -1402,6 +1410,12 @@ function saveShellSettings(next) {
     conciseMessages: next.conciseMessages == null
       ? current.conciseMessages !== false
       : next.conciseMessages !== false,
+    autoHandoffEnabled: next.autoHandoffEnabled == null
+      ? current.autoHandoffEnabled !== false
+      : next.autoHandoffEnabled !== false,
+    autoHandoffThreshold: next.autoHandoffThreshold == null
+      ? normalizeAutoHandoffThreshold(current.autoHandoffThreshold)
+      : normalizeAutoHandoffThreshold(next.autoHandoffThreshold),
     sendShortcut: next.sendShortcut == null
       ? normalizeSendShortcut(current.sendShortcut)
       : normalizeSendShortcut(next.sendShortcut),
@@ -1488,6 +1502,8 @@ function getSettingsSnapshot() {
     messageSoundEnabled: shell.messageSoundEnabled === true,
     messageSoundId: normalizeMessageSoundId(shell.messageSoundId),
     conciseMessages: shell.conciseMessages !== false,
+    autoHandoffEnabled: shell.autoHandoffEnabled !== false,
+    autoHandoffThreshold: normalizeAutoHandoffThreshold(shell.autoHandoffThreshold),
     sendShortcut: normalizeSendShortcut(shell.sendShortcut),
     debugMode: getRuntimeDebugMode(),
     debugModeSource: ENV_DEBUG_MODE ? 'env' : 'settings',
@@ -1567,7 +1583,6 @@ function createAuxiliaryModalWindow(options) {
     width: 400,
     height: 560,
     resizable: false,
-    closable: true,
     minimizable: true,
     maximizable: false,
     fullscreenable: false,
@@ -2972,8 +2987,9 @@ function shouldHideConciseAssistant(message) {
 
 function shouldHideHistoryMessage(message) {
   if (isToolHistoryMessage(message)) return true;
-  if (isExecCompletionNoticeText(extractMessageText(message))) return true;
   const role = normalizeHistoryRole(message?.role ?? message?.who);
+  if (role === 'system' && message?.__openclaw?.kind === 'reset') return true;
+  if (isExecCompletionNoticeText(extractMessageText(message))) return true;
   if (role === 'assistant' || role === 'them' || !role) {
     if (looksLikeLeakedToolPayloadText(extractMessageText(message))) return true;
   }
@@ -4155,6 +4171,157 @@ async function runMeetingBriefingFlow(config) {
   }
 }
 
+const pendingHandoffRuns = new Map();
+const handoffInFlightSessions = new Set();
+const backgroundInjectWatermarks = new Map();
+const backgroundInjectTimers = new Map();
+
+function handleHandoffGatewayChatEvent(payload) {
+  const runId = payload?.runId != null ? String(payload.runId) : '';
+  const pending = runId ? pendingHandoffRuns.get(runId) : null;
+  if (!pending) return false;
+  const text = extractMessageText(payload?.message);
+  if (text && text.length >= pending.text.length) pending.text = text;
+  if (payload.state === 'final') {
+    clearTimeout(pending.timer);
+    pendingHandoffRuns.delete(runId);
+    pending.resolve(pending.text.trim());
+  } else if (payload.state === 'error' || payload.state === 'aborted') {
+    clearTimeout(pending.timer);
+    pendingHandoffRuns.delete(runId);
+    pending.reject(new Error(payload.errorMessage || '摘要生成中断'));
+  }
+  return true;
+}
+
+async function runSilentHandoffSummary(client, sessionKey) {
+  const prompt = [
+    '[系统 · 会话交接摘要]',
+    '请用 500 字以内提炼当前会话的交接卡，直接输出正文，不要寒暄、不要调用任何工具：',
+    '1. 正在进行的任务与当前进展',
+    '2. 已确认的结论、约束与关键文件路径',
+    '3. 下一步待办事项',
+  ].join('\n');
+  const idempotencyKey = `qizi-handoff-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  return new Promise(async (resolve, reject) => {
+    const entry = {
+      text: '',
+      runId: idempotencyKey,
+      resolve,
+      reject,
+      timer: null,
+    };
+    entry.timer = setTimeout(() => {
+      pendingHandoffRuns.delete(entry.runId);
+      pendingHandoffRuns.delete(idempotencyKey);
+      reject(new Error('提炼交接摘要超时'));
+    }, 45_000);
+    if (typeof entry.timer.unref === 'function') entry.timer.unref();
+    pendingHandoffRuns.set(idempotencyKey, entry);
+    try {
+      const ack = await client.request('chat.send', {
+        sessionKey,
+        message: prompt,
+        deliver: false,
+        idempotencyKey,
+      }, 20_000);
+      const serverRunId = ack?.runId ? String(ack.runId) : '';
+      if (serverRunId && serverRunId !== idempotencyKey) {
+        pendingHandoffRuns.delete(idempotencyKey);
+        entry.runId = serverRunId;
+        pendingHandoffRuns.set(serverRunId, entry);
+      }
+    } catch (err) {
+      clearTimeout(entry.timer);
+      pendingHandoffRuns.delete(entry.runId);
+      pendingHandoffRuns.delete(idempotencyKey);
+      reject(err);
+    }
+  });
+}
+
+async function performSessionHandoff({ sessionKey } = {}) {
+  const key = String(sessionKey || getSessionKey() || '').trim();
+  if (!key) return { ok: false, error: '未指定会话' };
+  if (handoffInFlightSessions.has(key)) {
+    return { ok: false, error: '该会话正在交接中' };
+  }
+  handoffInFlightSessions.add(key);
+  try {
+    const client = ensureGateway();
+    await client.waitForConnect();
+    const summary = await runSilentHandoffSummary(client, key);
+    if (!summary) {
+      return { ok: false, error: '未生成有效交接摘要，已取消重置' };
+    }
+    try {
+      await client.request('sessions.reset', { key, reason: 'new' }, 20_000);
+    } catch {
+      await client.request('sessions.reset', { key }, 20_000);
+    }
+    invalidateDisplayChatHistory(key);
+    await client.request('chat.inject', {
+      sessionKey: key,
+      label: '新会话交接摘要',
+      message: summary,
+    }, 15_000);
+    debugEvent('session', 'session_handoff_done', { sessionKey: key, summaryChars: summary.length });
+    return { ok: true, sessionKey: key, summary };
+  } catch (err) {
+    return { ok: false, error: formatGatewayError(err) || err?.message || '交接失败' };
+  } finally {
+    handoffInFlightSessions.delete(key);
+  }
+}
+
+function scheduleBackgroundInjectCheck(sessionKey) {
+  const key = String(sessionKey || '').trim();
+  if (!key || isMeetingA2ASessionKey(key)) return;
+  const agentId = parseAgentIdFromSessionKey(key);
+  if (!agentId || key !== shellSessionKeyForAgent(agentId)) return;
+  if (backgroundInjectTimers.has(key)) clearTimeout(backgroundInjectTimers.get(key));
+  const timer = setTimeout(() => {
+    backgroundInjectTimers.delete(key);
+    void inspectBackgroundInjectedSession(key);
+  }, 350);
+  if (typeof timer.unref === 'function') timer.unref();
+  backgroundInjectTimers.set(key, timer);
+}
+
+async function inspectBackgroundInjectedSession(sessionKey) {
+  if (!gateway?.connected) return;
+  if (sessionKey === getSessionKey()) return;
+  try {
+    const res = await gateway.request('chat.history', {
+      sessionKey,
+      limit: 3,
+      maxChars: 2000,
+    }, 10_000);
+    const rows = Array.isArray(res?.messages) ? res.messages : [];
+    const converted = convertHistoryMessages(rows);
+    const latest = [...converted].reverse().find((m) => m && m.who === 'them' && String(m.text || '').trim());
+    if (!latest) return;
+    const ts = Number(latest.sentAtMs || 0);
+    const sig = `${latest.serverId || ''}:${ts}:${String(latest.text || '').slice(0, 60)}`;
+    if (ts > 0 && Date.now() - ts > 5 * 60 * 1000) {
+      backgroundInjectWatermarks.set(sessionKey, sig);
+      return;
+    }
+    if (backgroundInjectWatermarks.get(sessionKey) === sig) return;
+    backgroundInjectWatermarks.set(sessionKey, sig);
+    broadcastToRenderers('openclaw:session-chat', {
+      sessionKey,
+      gatewayRunId: `inject:${sig}`,
+      passive: true,
+      state: 'final',
+      text: String(latest.text || '').slice(0, 400),
+      injected: true,
+    });
+  } catch {
+    // non-fatal background unread check
+  }
+}
+
 function handleSessionsChangedEvent(payload) {
   const keys = new Set();
   if (payload?.key) keys.add(payload.key);
@@ -4170,6 +4337,11 @@ function handleSessionsChangedEvent(payload) {
   }
   const currentSession = getSessionKey();
   const affectsCurrent = keys.size === 0 || keys.has(currentSession);
+  for (const key of keys) {
+    if (key && key !== currentSession) {
+      scheduleBackgroundInjectCheck(key);
+    }
+  }
   debugEvent('session', 'sessions_changed', {
     currentSession,
     affectsCurrent,
@@ -4183,6 +4355,7 @@ function handleSessionsChangedEvent(payload) {
 
 function handleGatewayChatEvent(payload) {
   if (!payload || payload.runId == null) return;
+  if (handleHandoffGatewayChatEvent(payload)) return;
   if (handleMeetingGatewayChatEvent(payload)) return;
   if (activeMeetingSessionKey && payload.sessionKey === activeMeetingSessionKey) {
     if (payload.state === 'final' || payload.state === 'aborted' || payload.state === 'error') {
@@ -5588,8 +5761,18 @@ const CHAT_HISTORY_PAGE_LIMIT = 1000;
 const CHAT_HISTORY_PAGE_GUARD = 400;
 /** @type {Map<string, { sessionId: string, totalMessages: number | null, raw: object[] }>} */
 const chatHistoryAssemblies = new Map();
-/** @type {Map<string, Promise<object[]>>} */
+/** @type {Map<string, { epoch: number, promise: Promise<object[]> }>} */
 const chatHistoryAssemblyInflight = new Map();
+/** @type {Map<string, number>} */
+const chatHistoryEpoch = new Map();
+
+function invalidateDisplayChatHistory(sessionKey) {
+  const key = String(sessionKey || '').trim();
+  if (!key) return;
+  chatHistoryAssemblies.delete(key);
+  chatHistoryEpoch.set(key, (chatHistoryEpoch.get(key) || 0) + 1);
+  chatHistoryAssemblyInflight.delete(key);
+}
 
 function rawChatHistoryIdentity(message) {
   if (!message || typeof message !== 'object') return '';
@@ -5636,18 +5819,25 @@ function requestDisplayHistoryPage(client, sessionKey, offset) {
   });
 }
 
-function rememberAssembledHistory(sessionKey, sessionId, totalMessages, raw) {
+function rememberAssembledHistory(sessionKey, sessionId, totalMessages, raw, epoch) {
+  if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) return;
   chatHistoryAssemblies.set(sessionKey, { sessionId, totalMessages, raw });
 }
 
-async function assembleDisplayChatHistory(client, sessionKey) {
+async function assembleDisplayChatHistory(client, sessionKey, epoch) {
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) {
+      return loadDisplayChatHistory(client, sessionKey);
+    }
     const tail = await requestDisplayHistoryPage(client, sessionKey, 0);
+    if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) {
+      return loadDisplayChatHistory(client, sessionKey);
+    }
     const tailMessages = Array.isArray(tail?.messages) ? tail.messages : [];
     const sessionId = typeof tail?.sessionId === 'string' ? tail.sessionId : '';
     const totalMessages = typeof tail?.totalMessages === 'number' ? tail.totalMessages : null;
     if (!tail?.hasMore) {
-      rememberAssembledHistory(sessionKey, sessionId, totalMessages, tailMessages);
+      rememberAssembledHistory(sessionKey, sessionId, totalMessages, tailMessages, epoch);
       return tailMessages;
     }
 
@@ -5658,7 +5848,7 @@ async function assembleDisplayChatHistory(client, sessionKey) {
     if (cached && cached.sessionId === sessionId && totalsAllowReuse && Array.isArray(cached.raw)) {
       const spliced = spliceCachedHistoryWithTail(cached.raw, tailMessages);
       if (spliced) {
-        rememberAssembledHistory(sessionKey, sessionId, totalMessages, spliced);
+        rememberAssembledHistory(sessionKey, sessionId, totalMessages, spliced, epoch);
         return spliced;
       }
     }
@@ -5669,6 +5859,9 @@ async function assembleDisplayChatHistory(client, sessionKey) {
     let page = tail;
     let restarted = false;
     for (let guard = 0; guard < CHAT_HISTORY_PAGE_GUARD; guard += 1) {
+      if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) {
+        return loadDisplayChatHistory(client, sessionKey);
+      }
       if (guard > 0) page = await requestDisplayHistoryPage(client, sessionKey, offset);
       const pageSessionId = typeof page?.sessionId === 'string' ? page.sessionId : '';
       const pageTotal = typeof page?.totalMessages === 'number' ? page.totalMessages : null;
@@ -5684,28 +5877,36 @@ async function assembleDisplayChatHistory(client, sessionKey) {
         && (typeof page.nextOffset !== 'number' || page.nextOffset <= offset);
       if (!page?.hasMore || stalled) {
         const raw = pages.reverse().flat();
-        rememberAssembledHistory(sessionKey, pageSessionId || sessionId, pageTotal ?? totalMessages, raw);
+        rememberAssembledHistory(sessionKey, pageSessionId || sessionId, pageTotal ?? totalMessages, raw, epoch);
         return raw;
       }
       offset = page.nextOffset;
     }
     if (restarted) continue;
+    if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) {
+      return loadDisplayChatHistory(client, sessionKey);
+    }
     return pages.reverse().flat();
+  }
+  if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) {
+    return loadDisplayChatHistory(client, sessionKey);
   }
   const fallback = await requestDisplayHistoryPage(client, sessionKey, 0);
   return Array.isArray(fallback?.messages) ? fallback.messages : [];
 }
 
 function loadDisplayChatHistory(client, sessionKey) {
+  const epoch = chatHistoryEpoch.get(sessionKey) || 0;
   const existing = chatHistoryAssemblyInflight.get(sessionKey);
-  if (existing) return existing;
-  const job = assembleDisplayChatHistory(client, sessionKey).finally(() => {
-    if (chatHistoryAssemblyInflight.get(sessionKey) === job) {
+  if (existing && existing.epoch === epoch) return existing.promise;
+  const promise = assembleDisplayChatHistory(client, sessionKey, epoch).finally(() => {
+    const current = chatHistoryAssemblyInflight.get(sessionKey);
+    if (current && current.promise === promise) {
       chatHistoryAssemblyInflight.delete(sessionKey);
     }
   });
-  chatHistoryAssemblyInflight.set(sessionKey, job);
-  return job;
+  chatHistoryAssemblyInflight.set(sessionKey, { epoch, promise });
+  return promise;
 }
 
 function presentChatHistory(rawMessages) {
@@ -6233,11 +6434,16 @@ ipcMain.handle('openclaw:settings:save', (event, payload) => {
       messageSoundEnabled: payload?.messageSoundEnabled === true,
       messageSoundId: payload?.messageSoundId,
       conciseMessages: payload?.conciseMessages !== false,
+      autoHandoffEnabled: Object.prototype.hasOwnProperty.call(payload || {}, 'autoHandoffEnabled')
+        ? payload.autoHandoffEnabled === true
+        : undefined,
       sendShortcut: payload?.sendShortcut,
     });
+    const snapshot = getSettingsSnapshot();
     pushMaintaining('hermes:send-shortcut', {
-      sendShortcut: getSettingsSnapshot().sendShortcut,
+      sendShortcut: snapshot.sendShortcut,
     });
+    pushAppSettings(snapshot);
     restartGatewayAfterSettings();
     return { ok: true, snapshot: getSettingsSnapshot() };
   } catch (err) {
@@ -7134,6 +7340,10 @@ ipcMain.handle('openclaw:session:info', (event) => {
   if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
   return getSessionInfo();
 });
+ipcMain.handle('openclaw:session:handoff', (event, payload) => {
+  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
+  return performSessionHandoff(payload || {});
+});
 ipcMain.handle('openclaw:models:set', (event, qualifiedModel) => {
   if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
   return setSessionModel(qualifiedModel);
@@ -7788,6 +7998,23 @@ function pushMaintaining(channel, payload) {
   safeSendTo(maintainingWindow.webContents, channel, payload);
 }
 
+function appSettingsPayload(snapshot = getSettingsSnapshot()) {
+  return {
+    autoHandoffEnabled: snapshot.autoHandoffEnabled !== false,
+    autoHandoffThreshold: snapshot.autoHandoffThreshold,
+    messageSoundEnabled: snapshot.messageSoundEnabled === true,
+    messageSoundId: snapshot.messageSoundId,
+  };
+}
+
+function pushAppSettings(snapshot = getSettingsSnapshot()) {
+  const payload = appSettingsPayload(snapshot);
+  pushMaintaining('hermes:app-settings', payload);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    safeSendTo(mainWindow.webContents, 'openclaw:app-settings', snapshot);
+  }
+}
+
 function getMaintainingSession() {
   if (!maintainingSession) {
     maintainingSession = new MaintainingSession(app.getPath('userData'));
@@ -7798,6 +8025,7 @@ function getMaintainingSession() {
     maintainingSession.on('turn-error', (payload) => pushMaintaining('hermes:turn-error', payload));
     maintainingSession.on('request', (payload) => pushMaintaining('hermes:request', payload));
     maintainingSession.on('activity', (payload) => pushMaintaining('hermes:activity', payload));
+    maintainingSession.on('context', (detail) => pushMaintaining('hermes:context', detail));
   }
   return maintainingSession;
 }
@@ -8144,7 +8372,7 @@ ipcMain.handle('hermes:open', (event) => {
 ipcMain.handle('hermes:boot', async (event) => {
   if (!getAuthorizedMaintainingWindow(event)) return { ok: false, error: 'Forbidden' };
   const snapshot = await getMaintainingSession().ensureConnected();
-  return { ok: true, ...snapshot, sendShortcut: getSettingsSnapshot().sendShortcut };
+  return { ok: true, ...snapshot, ...appSettingsPayload(), sendShortcut: getSettingsSnapshot().sendShortcut };
 });
 
 ipcMain.handle('hermes:login', async (event, payload) => {
@@ -8187,6 +8415,36 @@ ipcMain.handle('hermes:send', async (event, payload) => {
   } catch (err) {
     return { ok: false, error: err.message || 'Send failed' };
   }
+});
+
+ipcMain.handle('hermes:context', async (event) => {
+  if (!getAuthorizedMaintainingWindow(event)) return { ok: false, error: 'Forbidden' };
+  try {
+    const context = await getMaintainingSession().context();
+    return { ok: true, context };
+  } catch (err) {
+    return { ok: false, error: err.message || 'Could not read context' };
+  }
+});
+
+ipcMain.handle('hermes:handoff', async (event) => {
+  if (!getAuthorizedMaintainingWindow(event)) return { ok: false, error: 'Forbidden' };
+  try {
+    await getMaintainingSession().handoff();
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message || '交接失败' };
+  }
+});
+
+ipcMain.handle('hermes:settings:patch', (event, payload) => {
+  if (!getAuthorizedMaintainingWindow(event)) return { ok: false, error: 'Forbidden' };
+  saveShellSettings({
+    autoHandoffEnabled: payload?.autoHandoffEnabled === true,
+  });
+  const snapshot = getSettingsSnapshot();
+  pushAppSettings(snapshot);
+  return { ok: true, snapshot: appSettingsPayload(snapshot) };
 });
 
 ipcMain.handle('hermes:abort', async (event) => {

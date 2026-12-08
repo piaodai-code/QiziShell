@@ -110,6 +110,49 @@ function parseDataUrl(dataUrl) {
   return { mime, ext, base64: match[2].replace(/\s/g, '') };
 }
 
+function finiteNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+// 与主窗口 OpenClaw contextTokens 一致。Hermes 在占用为 0 时不返回 context_max。
+const MAIN_WINDOW_CONTEXT_TOKENS = 131072;
+
+function contextDetailFromHermes(payload) {
+  const usage = payload && typeof payload.usage === 'object' ? payload.usage : payload;
+  if (!usage || typeof usage !== 'object') return null;
+  let used = finiteNumber(usage.context_used ?? usage.used ?? usage.context_tokens ?? usage.last_prompt_tokens);
+  let max = finiteNumber(usage.context_max ?? usage.max ?? usage.context_length);
+  const input = finiteNumber(usage.input ?? usage.input_tokens);
+  const output = finiteNumber(usage.output ?? usage.output_tokens);
+  const hasUsageShape = used != null || max != null || input != null || output != null
+    || finiteNumber(usage.calls ?? usage.total ?? usage.total_tokens) != null;
+  if (!hasUsageShape) return null;
+  if (max == null || max <= 0) max = MAIN_WINDOW_CONTEXT_TOKENS;
+  if (used == null) used = 0;
+  let percent = finiteNumber(usage.context_percent ?? usage.percent);
+  if (percent == null && max > 0) {
+    percent = Math.min(100, Math.round((used / max) * 100));
+  }
+  return {
+    used,
+    max,
+    percent,
+    fresh: usage.context_estimated !== true && usage.fresh !== false,
+    input: input == null ? 0 : input,
+    output: output == null ? 0 : output,
+    cost: finiteNumber(usage.cost ?? usage.estimated_cost_usd ?? usage.estimatedCostUsd),
+  };
+}
+
+const HANDOFF_SUMMARY_PROMPT = [
+  '[系统 · 会话交接摘要]',
+  '请用 500 字以内提炼当前会话的交接卡，直接输出正文，不要寒暄、不要调用任何工具：',
+  '1. 正在进行的任务与当前进展',
+  '2. 已确认的结论、约束与关键文件路径',
+  '3. 下一步待办事项',
+].join('\n');
+
 function clipLine(value, max = 160) {
   const text = String(value || '').replace(/\s+/g, ' ').trim();
   if (!text) return '';
@@ -244,6 +287,8 @@ class HermesClient extends EventEmitter {
     this.nextId = 1;
     this.liveSessionId = '';
     this.storedSessionId = '';
+    this.pendingBtw = new Map();
+    this.handoffRunning = false;
     this.baseUrl = '';
     this.streamBuffer = '';
     this.thoughtTail = '';
@@ -466,6 +511,80 @@ class HermesClient extends EventEmitter {
     return this.rpc('session.interrupt', { session_id: this.liveSessionId }, 15000);
   }
 
+  async context() {
+    if (!this.liveSessionId) return null;
+    const result = await this.rpc('session.usage', { session_id: this.liveSessionId }, 15000);
+    const detail = contextDetailFromHermes(result);
+    if (detail) this.emit('context', detail);
+    return detail;
+  }
+
+  handoff() {
+    if (!this.liveSessionId) return Promise.reject(new Error('Not connected'));
+    if (this.handoffRunning) return Promise.reject(new Error('该会话正在交接中'));
+    const sessionId = this.liveSessionId;
+    this.handoffRunning = true;
+    return this.summarizeForHandoff(sessionId)
+      .then(async (summary) => {
+        if (!summary) throw new Error('未生成有效交接摘要，已取消重置');
+        if (!this.ws || this.ws.readyState !== 1 || this.liveSessionId !== sessionId) {
+          throw new Error('交接时连接已断开');
+        }
+        const opened = await this.rpc('session.create', {
+          messages: [{ role: 'assistant', content: summary }],
+        }, RPC_TIMEOUT_MS);
+        const nextId = String(opened?.session_id || '');
+        if (!nextId) throw new Error('未能开启新会话');
+        this.liveSessionId = nextId;
+        this.storedSessionId = String(opened.stored_session_id || opened.resumed || '');
+        const seeded = historyToUiMessages(opened?.messages);
+        this.emit('history', seeded.length ? seeded : [{
+          who: 'them',
+          text: summary,
+          images: [],
+          time: '',
+        }]);
+        this.context().catch(() => {});
+        return { ok: true, summary };
+      })
+      .finally(() => {
+        this.handoffRunning = false;
+      });
+  }
+
+  summarizeForHandoff(sessionId) {
+    return new Promise((resolve, reject) => {
+      let taskId = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        finish(new Error('提炼交接摘要超时'));
+      }, 45000);
+      const finish = (err, text) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (taskId) this.pendingBtw.delete(taskId);
+        if (err) reject(err);
+        else resolve(text);
+      };
+      this.rpc('prompt.btw', { session_id: sessionId, text: HANDOFF_SUMMARY_PROMPT }, 20000)
+        .then((ack) => {
+          const immediate = String(ack?.text || '').trim();
+          if (immediate) {
+            finish(null, immediate);
+            return;
+          }
+          taskId = String(ack?.task_id || '');
+          if (!taskId) {
+            finish(new Error('未生成有效交接摘要，已取消重置'));
+            return;
+          }
+          this.pendingBtw.set(taskId, finish);
+        })
+        .catch((err) => finish(err));
+    });
+  }
+
   respond(id, result) {
     if (!this.ws || this.ws.readyState !== 1) throw new Error('Not connected');
     this.ws.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
@@ -538,6 +657,23 @@ class HermesClient extends EventEmitter {
       this.streamBuffer = '';
       this.thoughtTail = '';
       this.emit('complete', { text });
+      const detail = contextDetailFromHermes(payload.usage || payload);
+      if (detail) this.emit('context', detail);
+      return;
+    }
+    if (type === 'btw.complete') {
+      const taskId = String(payload.task_id || '');
+      const finish = taskId ? this.pendingBtw.get(taskId) : null;
+      if (finish) {
+        this.pendingBtw.delete(taskId);
+        if (payload.error) finish(new Error(String(payload.error)));
+        else finish(null, String(payload.text || '').trim());
+      }
+      return;
+    }
+    if (type === 'session.usage') {
+      const detail = contextDetailFromHermes(payload);
+      if (detail) this.emit('context', detail);
       return;
     }
     if (type === 'error') {
@@ -596,6 +732,8 @@ class HermesClient extends EventEmitter {
     const ws = this.ws;
     this.ws = null;
     this.liveSessionId = '';
+    for (const finish of this.pendingBtw.values()) finish(new Error('Disconnected'));
+    this.pendingBtw.clear();
     if (ws && ws.readyState !== 3) {
       try { ws.close(); } catch { /* already closing */ }
     }
@@ -607,6 +745,7 @@ module.exports = {
   HermesClient,
   normalizeDashboardUrl,
   historyToUiMessages,
+  contextDetailFromHermes,
   parseDataUrl,
   dashboardToWsUrl,
 };

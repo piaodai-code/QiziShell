@@ -1,5 +1,6 @@
 .DS_Store
 .env.local
+GEMINI.md
 node_modules/
 vapid.json
 push-subscriptions.json

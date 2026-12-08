@@ -51,6 +51,7 @@ class MaintainingSession extends EventEmitter {
     this.client.on('turn-error', (payload) => this.emit('turn-error', payload));
     this.client.on('request', (payload) => this.emit('request', payload));
     this.client.on('activity', (payload) => this.emit('activity', payload));
+    this.client.on('context', (detail) => this.emit('context', detail));
     this.client.on('close', (info) => {
       this.onClose(info);
     });
@@ -195,6 +196,14 @@ class MaintainingSession extends EventEmitter {
 
   abort() {
     return this.client.abort();
+  }
+
+  context() {
+    return this.client.context();
+  }
+
+  handoff() {
+    return this.client.handoff();
   }
 
   respond(id, result) {

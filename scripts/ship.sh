@@ -18,10 +18,11 @@ Usage: npm run ship [-- NEW_VERSION] [-m "commit message"]
   -m "msg"     可选，提交说明（默认 Release vX.Y.Z）
 
 会依次执行：
-  1. 提交并 push 到 main
-  2. npm run build（本地 dist/QiziShell-*-arm64.dmg）
-  3. git tag vX.Y.Z && push tag（触发 GitHub Actions 上传）
-  4. 若已安装 gh 且已登录，立即上传到 GitHub Release
+  1. npm test（lint + 无界面回归；失败则中止，不改版本号、不提交）
+  2. 提交并 push 到 main
+  3. npm run build（本地 dist/QiziShell-*-arm64.dmg）
+  4. git tag vX.Y.Z && push tag（触发 GitHub Actions 上传）
+  5. 若已安装 gh 且已登录，立即上传到 GitHub Release
 EOF
 }
 
@@ -54,6 +55,12 @@ done
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 if [[ "$BRANCH" != "main" ]]; then
   echo "错误：请在 main 分支执行（当前: ${BRANCH}）" >&2
+  exit 1
+fi
+
+echo "==> 发版前门禁：npm test"
+if ! npm test; then
+  echo "错误：npm test 未通过，发版已中止。未修改版本号，也未创建提交。" >&2
   exit 1
 fi
 
