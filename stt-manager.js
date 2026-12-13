@@ -1,5 +1,5 @@
 /**
- * Mac Apple Silicon local STT via mlx-whisper-small.
+ * Mac Apple Silicon local STT via Qwen3-ASR 1.7B (mlx-audio).
  * Installs to userData/stt/ (venv, models, optional ffmpeg).
  */
 const fs = require('fs');
@@ -9,25 +9,95 @@ const { spawn } = require('child_process');
 const https = require('https');
 const http = require('http');
 
-const STT_ENGINE = 'mlx-whisper-small';
-const STT_MODEL = 'mlx-community/whisper-small-mlx';
+const STT_ENGINE = 'qwen3-asr-1.7b';
+const STT_MODEL = 'mlx-community/Qwen3-ASR-1.7B-8bit';
+const MIN_PYTHON_MINOR = 11;
 const READY_FILENAME = 'READY.json';
+const DEFAULT_STT_CLOUD_URL = 'https://api.openai.com/v1';
+const DEFAULT_STT_CLOUD_MODEL = 'gpt-4o-mini-transcribe';
+
+function ffmpegReleaseUrl(arch = process.arch) {
+  const cpu = arch === 'x64' ? 'amd64' : 'arm64';
+  return `https://ffmpeg.martin-riedl.de/redirect/latest/macos/${cpu}/release/ffmpeg.zip`;
+}
+
+function resolveHttpLocation(currentUrl, location) {
+  return new URL(location, currentUrl).href;
+}
+
+function normalizeSttProvider(value) {
+  return value === 'cloud' ? 'cloud' : 'local';
+}
+
+function normalizeSttCloudUrl(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    parsed.hash = '';
+    return parsed.toString().replace(/\/$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function normalizeSttCloudModel(value) {
+  const model = String(value || '').trim();
+  if (!model || model.length > 120) return '';
+  if (!/^[\w.@:/-]+$/.test(model)) return '';
+  return model;
+}
+
+function cloudTranscriptionEndpoint(value) {
+  const plan = cloudRequestPlan(value);
+  return plan?.endpoint || '';
+}
+
+function cloudRequestPlan(value) {
+  const url = normalizeSttCloudUrl(value);
+  if (!url) return null;
+  let pathname = '';
+  try {
+    pathname = new URL(url).pathname.replace(/\/$/, '');
+  } catch {
+    return null;
+  }
+  if (/\/multimodal-generation\/generation$/i.test(pathname)) {
+    return { kind: 'dashscope-asr', endpoint: url };
+  }
+  if (/\/audio\/transcriptions$/i.test(pathname)) {
+    return { kind: 'openai', endpoint: url };
+  }
+  return { kind: 'openai', endpoint: `${url}/audio/transcriptions` };
+}
+
+function audioFormatForFile(filePath) {
+  const ext = path.extname(String(filePath || '')).replace(/^\./, '').toLowerCase();
+  if (ext === 'mp3') return 'mp3';
+  if (ext === 'wav') return 'wav';
+  if (ext === 'mp4' || ext === 'm4a') return 'm4a';
+  if (ext === 'opus' || ext === 'ogg' || ext === 'webm') return 'opus';
+  return ext || 'wav';
+}
 
 /** @type {import('electron').App | null} */
 let electronApp = null;
 /** @type {boolean} */
 let installInProgress = false;
+/** @type {null | { proc: import('child_process').ChildProcess, buf: string, pending: Array<{ resolve: Function, reject: Function }>, ready: Promise<void>, resolveReady: Function | null, rejectReady: Function | null, settled: boolean }} */
+let asrWorker = null;
 
 const INSTALL_COMPONENTS = [
   {
     id: 'python-deps',
-    label: 'mlx-whisper 及 Python 依赖（MLX、PyTorch 等）',
-    sizeLabel: '约 800 MB – 1.2 GB',
+    label: 'mlx-audio 运行库（Qwen3-ASR）',
+    sizeLabel: '约 400 MB – 800 MB',
   },
   {
     id: 'model',
-    label: 'Whisper Small 语音识别模型（mlx-community/whisper-small-mlx）',
-    sizeLabel: '约 460 MB',
+    label: 'Qwen3-ASR 1.7B（8-bit，中英混说、带标点）',
+    sizeLabel: '约 2.5 GB',
   },
   {
     id: 'ffmpeg',
@@ -143,15 +213,25 @@ function commandExists(cmd) {
   });
 }
 
+function pythonMeetsMinimum(text) {
+  const match = String(text || '').match(/Python\s+(\d+)\.(\d+)/i);
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 3 || (major === 3 && minor >= MIN_PYTHON_MINOR);
+}
+
 async function findSystemPython3() {
-  const candidates = ['python3', '/usr/bin/python3', '/opt/homebrew/bin/python3', '/usr/local/bin/python3'];
+  const names = ['python3.13', 'python3.12', 'python3.11', 'python3'];
+  const prefixes = ['', '/opt/homebrew/bin/', '/usr/local/bin/', '/usr/bin/'];
+  const candidates = [];
+  for (const name of names) {
+    for (const prefix of prefixes) candidates.push(`${prefix}${name}`);
+  }
   for (const cmd of candidates) {
     try {
       const result = await runProcess(cmd, ['--version']);
-      const combined = `${result.stdout}\n${result.stderr}`;
-      if (/python 3\.\d+/i.test(combined)) {
-        return cmd;
-      }
+      if (pythonMeetsMinimum(`${result.stdout}\n${result.stderr}`)) return cmd;
     } catch {
       // try next
     }
@@ -159,18 +239,30 @@ async function findSystemPython3() {
   return null;
 }
 
-function downloadFile(url, destPath, onProgress) {
+function downloadFile(url, destPath, onProgress, redirectsLeft = 5) {
   return new Promise((resolve, reject) => {
     const file = fs.createWriteStream(destPath);
-    const request = (url.startsWith('https') ? https : http).get(url, (response) => {
-      if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
+    const request = (url.startsWith('https') ? https : http).get(url, {
+      headers: { 'User-Agent': 'QiziShell' },
+    }, (response) => {
+      const status = response.statusCode || 0;
+      if (status >= 300 && status < 400 && response.headers.location) {
+        response.resume();
         file.close();
         fs.unlink(destPath, () => {});
-        downloadFile(response.headers.location, destPath, onProgress).then(resolve).catch(reject);
+        if (redirectsLeft <= 0) {
+          reject(new Error('下载失败，重定向次数过多'));
+          return;
+        }
+        const nextUrl = resolveHttpLocation(url, response.headers.location);
+        downloadFile(nextUrl, destPath, onProgress, redirectsLeft - 1).then(resolve).catch(reject);
         return;
       }
-      if (response.statusCode !== 200) {
-        reject(new Error(`下载失败 HTTP ${response.statusCode}`));
+      if (status !== 200) {
+        response.resume();
+        file.close();
+        fs.unlink(destPath, () => {});
+        reject(new Error(`下载失败 HTTP ${status}`));
         return;
       }
       const total = Number.parseInt(response.headers['content-length'] || '0', 10);
@@ -206,7 +298,7 @@ async function ensureFfmpeg(progress) {
   fs.mkdirSync(binDir, { recursive: true });
   const zipPath = path.join(binDir, 'ffmpeg.zip');
 
-  await downloadFile('https://evermeet.cx/ffmpeg/getrelease/zip', zipPath, (ratio) => {
+  await downloadFile(ffmpegReleaseUrl(), zipPath, (ratio) => {
     progress?.({ stage: 'ffmpeg', message: '正在下载 ffmpeg…', percent: Math.round(ratio * 100) });
   });
 
@@ -279,24 +371,21 @@ async function installStt(progress) {
     if (!systemPython) {
       return {
         ok: false,
-        error: '未检测到 Python 3。请从 https://www.python.org/downloads/ 安装 Python 3.10 或更高版本后重试。',
+        error: '未检测到 Python 3.11。请从 https://www.python.org/downloads/ 安装 Python 3.11 或更高版本后重试。',
         needsPython: true,
       };
     }
 
     reportProgress({ stage: 'venv', message: '正在创建 Python 虚拟环境…', percent: 10 });
-    const venvDir = path.join(sttRoot, 'venv');
-    if (!fs.existsSync(path.join(venvDir, 'bin', 'python3'))) {
-      await runProcess(systemPython, ['-m', 'venv', venvDir]);
-    }
+    await ensureSttVenv(systemPython);
 
     const python = getVenvPython();
 
-    reportProgress({ stage: 'pip', message: '正在安装 mlx-whisper（体积较大，请耐心等待）…', percent: 15 });
+    reportProgress({ stage: 'pip', message: '正在安装 mlx-audio（体积较大，请耐心等待）…', percent: 15 });
     await runProcess(python, ['-m', 'pip', 'install', '--upgrade', 'pip'], { env: buildSttEnv() });
     await runProcess(
       python,
-      ['-m', 'pip', 'install', 'mlx-whisper'],
+      ['-m', 'pip', 'install', 'mlx-audio'],
       {
         env: buildSttEnv(),
         onStderr: (text) => {
@@ -317,7 +406,7 @@ async function installStt(progress) {
     reportProgress({ stage: 'ffmpeg', message: '正在配置 ffmpeg…', percent: 55 });
     const ffmpegPath = await ensureFfmpeg(reportProgress);
 
-    reportProgress({ stage: 'model', message: '正在下载 Whisper Small 模型…', percent: 65 });
+    reportProgress({ stage: 'model', message: '正在下载 Qwen3-ASR 1.7B…', percent: 65 });
     const env = buildSttEnv(ffmpegPath);
     const prefetchScript = `
 import os
@@ -341,7 +430,7 @@ print("OK")
     });
 
     reportProgress({ stage: 'verify', message: '正在验证安装…', percent: 92 });
-    await runProcess(python, ['-c', 'import mlx_whisper; print("OK")'], { env });
+    await runProcess(python, ['-c', 'from mlx_audio.stt import load; print("OK")'], { env });
 
     const meta = {
       engine: STT_ENGINE,
@@ -362,10 +451,55 @@ print("OK")
   }
 }
 
+function stopAsrWorker() {
+  const worker = asrWorker;
+  asrWorker = null;
+  if (!worker) return;
+  worker.settled = true;
+  try {
+    worker.proc.stdin.end();
+  } catch {
+    // ignore
+  }
+  try {
+    worker.proc.kill();
+  } catch {
+    // ignore
+  }
+  const err = new Error('语音识别已停止');
+  worker.rejectReady?.(err);
+  const pending = worker.pending.splice(0);
+  pending.forEach((item) => item.reject(err));
+}
+
+async function ensureSttVenv(systemPython) {
+  stopAsrWorker();
+  const venvDir = path.join(getSttRoot(), 'venv');
+  const python = getVenvPython();
+  let recreate = !fs.existsSync(python);
+  if (!recreate) {
+    try {
+      const result = await runProcess(python, ['--version']);
+      if (!pythonMeetsMinimum(`${result.stdout}\n${result.stderr}`)) recreate = true;
+    } catch {
+      recreate = true;
+    }
+  }
+  const meta = readReadyMeta();
+  if (meta && (meta.engine !== STT_ENGINE || meta.model !== STT_MODEL)) recreate = true;
+  if (recreate && fs.existsSync(venvDir)) {
+    fs.rmSync(venvDir, { recursive: true, force: true });
+  }
+  if (!fs.existsSync(python)) {
+    await runProcess(systemPython, ['-m', 'venv', venvDir]);
+  }
+}
+
 async function uninstallStt() {
   if (installInProgress) {
     return { ok: false, error: '正在安装中，请稍候再卸载。' };
   }
+  stopAsrWorker();
   const sttRoot = getSttRoot();
   try {
     if (fs.existsSync(sttRoot)) {
@@ -381,7 +515,7 @@ function isSttReady() {
   const support = getPlatformSupport();
   if (!support.supported) return false;
   const meta = readReadyMeta();
-  if (!meta) return false;
+  if (!meta || meta.engine !== STT_ENGINE || meta.model !== STT_MODEL) return false;
   const python = getVenvPython();
   return fs.existsSync(python) && fs.existsSync(getReadyPath());
 }
@@ -400,8 +534,246 @@ function getSttStatus() {
     model: ready ? STT_MODEL : null,
     installedAt: meta?.installedAt || null,
     components: INSTALL_COMPONENTS,
-    totalSizeLabel: '合计约 1.3 – 1.7 GB（视网络与系统是否已有 ffmpeg 略有浮动）',
+    totalSizeLabel: '合计约 3 – 3.5 GB（视网络与系统是否已有 ffmpeg 略有浮动）',
   };
+}
+
+function cloudErrorText(parsed, status) {
+  const message = parsed?.error?.message || parsed?.message || parsed?.code || `云端识别失败 HTTP ${status}`;
+  return String(message).slice(0, 300);
+}
+
+async function transcribeDashscopeAsr(audioPath, { endpoint, model, apiKey }) {
+  const bytes = fs.readFileSync(audioPath);
+  const format = audioFormatForFile(audioPath);
+  const mime = format === 'mp3' ? 'audio/mpeg' : (format === 'wav' ? 'audio/wav' : (format === 'm4a' ? 'audio/mp4' : 'audio/ogg'));
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model,
+      input: {
+        messages: [{
+          role: 'user',
+          content: [{
+            type: 'input_audio',
+            input_audio: { data: `data:${mime};base64,${bytes.toString('base64')}` },
+          }],
+        }],
+      },
+      parameters: { format },
+    }),
+  });
+  const raw = await response.text();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = null;
+  }
+  if (!response.ok) return { ok: false, error: cloudErrorText(parsed, response.status) };
+  const text = parsed?.text || parsed?.output?.text || parsed?.output?.sentence?.text || '';
+  return { ok: true, text: String(text).trim() };
+}
+
+async function transcribeOpenAiAudio(audioPath, { endpoint, model, apiKey }) {
+  const form = new FormData();
+  form.append('model', model);
+  form.append('file', new Blob([fs.readFileSync(audioPath)]), path.basename(audioPath) || 'audio.webm');
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${apiKey}` },
+    body: form,
+  });
+  const raw = await response.text();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    parsed = null;
+  }
+  if (!response.ok) return { ok: false, error: cloudErrorText(parsed, response.status) };
+  return { ok: true, text: String(parsed?.text || parsed?.transcript || '').trim() };
+}
+
+async function transcribeWithCloud(audioPath, config) {
+  const plan = cloudRequestPlan(config?.url);
+  const model = normalizeSttCloudModel(config?.model);
+  const apiKey = String(config?.apiKey || '').trim();
+  if (!plan || !model || !apiKey) {
+    return { ok: false, error: '请先填写云端接口、模型和 API Key' };
+  }
+  if (!audioPath || !fs.existsSync(audioPath)) {
+    return { ok: false, error: '音频文件不存在' };
+  }
+  try {
+    if (plan.kind === 'dashscope-asr') {
+      return await transcribeDashscopeAsr(audioPath, { endpoint: plan.endpoint, model, apiKey });
+    }
+    return await transcribeOpenAiAudio(audioPath, { endpoint: plan.endpoint, model, apiKey });
+  } catch {
+    return { ok: false, error: '云端识别连不上' };
+  }
+}
+
+async function transcribeSpeech(audioPath, options = {}) {
+  if (normalizeSttProvider(options.provider) === 'cloud') {
+    return transcribeWithCloud(audioPath, options);
+  }
+  return transcribeAudioFile(audioPath);
+}
+
+function sttWorkerSource() {
+  return `
+import json, sys
+from mlx_audio.stt import load
+
+def emit(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+try:
+    model = load(${JSON.stringify(STT_MODEL)})
+except Exception as exc:
+    emit({"ready": False, "error": str(exc)})
+    raise SystemExit(1)
+emit({"ready": True})
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        req = json.loads(raw)
+        result = model.generate(req["path"])
+        text = getattr(result, "text", "") or ""
+        marker = "<asr_text>"
+        if marker in text:
+            text = text.split(marker, 1)[1]
+        emit({"ok": True, "text": text.strip()})
+    except Exception as exc:
+        emit({"ok": False, "error": str(exc)})
+`;
+}
+
+function startAsrWorker() {
+  if (asrWorker) return asrWorker;
+  const meta = readReadyMeta();
+  const python = meta?.pythonPath || getVenvPython();
+  const ffmpegPath = meta?.ffmpegPath || getBundledFfmpeg();
+  const env = buildSttEnv(fs.existsSync(ffmpegPath) ? ffmpegPath : 'ffmpeg');
+  const proc = spawn(python, ['-u', '-c', sttWorkerSource()], { env });
+  const worker = {
+    proc,
+    buf: '',
+    pending: [],
+    ready: null,
+    resolveReady: null,
+    rejectReady: null,
+    settled: false,
+  };
+  worker.ready = new Promise((resolve, reject) => {
+    worker.resolveReady = resolve;
+    worker.rejectReady = reject;
+  });
+  const fail = (err) => {
+    if (asrWorker === worker) asrWorker = null;
+    if (!worker.readyDone) {
+      worker.readyDone = true;
+      worker.rejectReady?.(err);
+    }
+    const pending = worker.pending.splice(0);
+    pending.forEach((item) => item.reject(err));
+  };
+  proc.stdout.on('data', (chunk) => {
+    worker.buf += chunk.toString();
+    let nl = worker.buf.indexOf('\n');
+    while (nl >= 0) {
+      const line = worker.buf.slice(0, nl).trim();
+      worker.buf = worker.buf.slice(nl + 1);
+      nl = worker.buf.indexOf('\n');
+      if (!line) continue;
+      let msg = null;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (msg.ready === true) {
+        worker.readyDone = true;
+        worker.resolveReady?.();
+        continue;
+      }
+      if (msg.ready === false) {
+        fail(new Error(msg.error || '识别模型加载失败'));
+        continue;
+      }
+      const pending = worker.pending.shift();
+      if (pending) pending.resolve(msg);
+    }
+  });
+  proc.stderr.on('data', () => {});
+  proc.on('error', fail);
+  proc.on('close', () => {
+    fail(new Error('语音识别进程已退出'));
+  });
+  asrWorker = worker;
+  return worker;
+}
+
+function resolveFfmpegBin() {
+  const meta = readReadyMeta();
+  if (meta?.ffmpegPath && meta.ffmpegPath !== 'ffmpeg' && fs.existsSync(meta.ffmpegPath)) {
+    return meta.ffmpegPath;
+  }
+  if (fs.existsSync(getBundledFfmpeg())) return getBundledFfmpeg();
+  return 'ffmpeg';
+}
+
+async function transcodeToWav(audioPath) {
+  const wavPath = path.join(os.tmpdir(), `qizi-stt-${process.pid}-${Date.now()}.wav`);
+  await runProcess(resolveFfmpegBin(), [
+    '-y',
+    '-i',
+    audioPath,
+    '-ac',
+    '1',
+    '-ar',
+    '16000',
+    '-c:a',
+    'pcm_s16le',
+    wavPath,
+  ]);
+  return wavPath;
+}
+
+function requestAsr(worker, audioPath) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    timer = setTimeout(() => {
+      finish(reject, new Error('识别超时'));
+      stopAsrWorker();
+    }, 180000);
+    worker.pending.push({
+      resolve: (msg) => finish(resolve, msg),
+      reject: (err) => finish(reject, err),
+    });
+    try {
+      worker.proc.stdin.write(`${JSON.stringify({ path: audioPath })}\n`);
+    } catch (err) {
+      finish(reject, err);
+    }
+  });
 }
 
 async function transcribeAudioFile(audioPath) {
@@ -412,28 +784,20 @@ async function transcribeAudioFile(audioPath) {
     return { ok: false, error: '音频文件不存在' };
   }
 
-  const meta = readReadyMeta();
-  const python = meta?.pythonPath || getVenvPython();
-  const ffmpegPath = meta?.ffmpegPath || getBundledFfmpeg();
-  const env = buildSttEnv(fs.existsSync(ffmpegPath) ? ffmpegPath : 'ffmpeg');
-
-  const script = `
-import json, sys
-import mlx_whisper
-result = mlx_whisper.transcribe(
-    sys.argv[1],
-    path_or_hf_repo=${JSON.stringify(STT_MODEL)},
-)
-print(json.dumps({"text": result.get("text", "")}, ensure_ascii=False))
-`;
-
+  let wavPath = '';
   try {
-    const { stdout } = await runProcess(python, ['-c', script, audioPath], { env });
-    const line = stdout.trim().split('\n').filter(Boolean).pop();
-    const parsed = JSON.parse(line || '{}');
+    wavPath = await transcodeToWav(audioPath);
+    const worker = startAsrWorker();
+    await worker.ready;
+    const parsed = await requestAsr(worker, wavPath);
+    if (!parsed?.ok) return { ok: false, error: parsed?.error || '识别失败' };
     return { ok: true, text: String(parsed.text || '').trim() };
   } catch (err) {
     return { ok: false, error: err.message || '识别失败' };
+  } finally {
+    if (wavPath) {
+      fs.unlink(wavPath, () => {});
+    }
   }
 }
 
@@ -443,6 +807,16 @@ module.exports = {
   installStt,
   uninstallStt,
   transcribeAudioFile,
+  transcribeSpeech,
   isSttReady,
   INSTALL_COMPONENTS,
+  DEFAULT_STT_CLOUD_URL,
+  DEFAULT_STT_CLOUD_MODEL,
+  ffmpegReleaseUrl,
+  resolveHttpLocation,
+  normalizeSttProvider,
+  normalizeSttCloudUrl,
+  normalizeSttCloudModel,
+  cloudTranscriptionEndpoint,
+  cloudRequestPlan,
 };

@@ -87,14 +87,6 @@ const settingsSoundPreviewBtn = document.getElementById('settings-sound-preview'
 const settingsSendShortcutBtn = document.getElementById('settings-send-shortcut');
 const settingsSendShortcutResetBtn = document.getElementById('settings-send-shortcut-reset');
 const settingsSendShortcutNote = document.getElementById('settings-send-shortcut-note');
-if (settingsMessageSound) {
-  settingsMessageSound.addEventListener('change', syncMessageSoundSelectEnabled);
-}
-if (settingsSoundPreviewBtn) {
-  settingsSoundPreviewBtn.addEventListener('click', () => {
-    playMessageSoundPreview();
-  });
-}
 const MESSAGE_SOUNDS = [
   { id: '日历铃声.mp3', file: 'assets/sounds/日历铃声.mp3' },
   { id: '明亮音调.mp3', file: 'assets/sounds/明亮音调.mp3' },
@@ -104,12 +96,13 @@ let messageSoundEnabled = false;
 let messageSoundId = MESSAGE_SOUNDS[0].id;
 let conciseMessages = true;
 let autoHandoffEnabled = true;
-let autoHandoffThreshold = 75;
+let autoHandoffThreshold = 85;
 let sendShortcut = 'Enter';
 let draftSendShortcut = 'Enter';
 let sendShortcutCapturing = false;
 const SEND_SHORTCUT_NOTE = '默认：回车=发送；改变后，回车=换行';
 const soundedRunIds = new Map();
+const soundedTextKeys = new Map();
 const forwardModal = document.getElementById('forward-modal');
 const forwardAgentsListEl = document.getElementById('forward-agents-list');
 const forwardPreviewMetaEl = document.getElementById('forward-preview-meta');
@@ -150,6 +143,15 @@ const settingsSttTimerEl = document.getElementById('settings-stt-timer');
 const settingsSttResultEl = document.getElementById('settings-stt-result');
 const settingsSttUninstallBtn = document.getElementById('settings-stt-uninstall-btn');
 const settingsSttUninstallBarEl = document.getElementById('settings-stt-uninstall-bar');
+const settingsSttProviderLocal = document.getElementById('settings-stt-provider-local');
+const settingsSttProviderCloud = document.getElementById('settings-stt-provider-cloud');
+const settingsSttCloudEl = document.getElementById('settings-stt-cloud');
+const settingsSttCloudUrl = document.getElementById('settings-stt-cloud-url');
+const settingsSttCloudModel = document.getElementById('settings-stt-cloud-model');
+const settingsSttCloudKey = document.getElementById('settings-stt-cloud-key');
+const settingsSttCloudKeyToggle = document.getElementById('settings-stt-cloud-key-toggle');
+const settingsSttCloudKeyNote = document.getElementById('settings-stt-cloud-key-note');
+const settingsSttReadyMsgEl = document.getElementById('settings-stt-ready-msg');
 const settingsTabGatewayBtn = document.getElementById('settings-tab-gateway');
 const settingsTabAppBtn = document.getElementById('settings-tab-app');
 const settingsTabSttBtn = document.getElementById('settings-tab-stt');
@@ -161,6 +163,11 @@ const sttRecordingWaveCanvas = document.getElementById('stt-recording-wave');
 const sttRecordingWaveWrap = sttRecordingWaveCanvas?.closest('.stt-recording-wave-wrap');
 const sttRecordingStopBtn = document.getElementById('stt-recording-stop-btn');
 const sttRecordingCancelBtn = document.getElementById('stt-recording-cancel-btn');
+const composerSttBarEl = document.getElementById('composer-stt-bar');
+const composerSttWaveCanvas = document.getElementById('composer-stt-wave');
+const composerSttTimerEl = document.getElementById('composer-stt-timer');
+const composerSttCancelBtn = document.getElementById('composer-stt-cancel');
+const composerSttStopBtn = document.getElementById('composer-stt-stop');
 const composerInputWrapEl = document.getElementById('composer-input-wrap');
 const auxModalDimEl = document.getElementById('aux-modal-dim');
 const btwSideDockEl = document.getElementById('btw-side-dock');
@@ -174,6 +181,8 @@ const queueSideCloseBtn = document.getElementById('queue-side-close');
 let activeSettingsTab = 'gateway';
 
 let sttReady = false;
+let sttProvider = 'local';
+let sttCloudReady = false;
 let sttRecording = false;
 let sttRecordingMode = null;
 let sttMediaRecorder = null;
@@ -436,10 +445,33 @@ let shellMainKey = 'main';
 const shellSessionKeyByAgent = new Map();
 const STREAM_RENDER_MIN_MS = 48;
 const ENABLE_LOCAL_MESSAGE_SAVE = true;
-/** @type {Map<string, object[]>} */
-const messageArchiveCache = new Map();
-/** @type {Map<string, Promise<void>>} */
-const archiveWriteChain = new Map();
+const historyArchiveClient = window.HistoryArchive.create({
+  enabled: () => ENABLE_LOCAL_MESSAGE_SAVE,
+  mergeArchiveRecords: (...args) => mergeArchiveRecords(...args),
+  finalizeHistoryMessages: (...args) => finalizeHistoryMessages(...args),
+  isKnownInHistory: (...args) => isKnownInHistory(...args),
+  messagesStorageKey: (...args) => messagesStorageKey(...args),
+  defaultSessionKey: () => DEFAULT_SESSION_KEY,
+  legacyStorageKey: () => LEGACY_STORAGE_KEY,
+  storagePrefix: () => STORAGE_PREFIX,
+  normalizeUserMessageRecord: (...args) => normalizeUserMessageRecord(...args),
+  backfillMessageSentAtMs: (...args) => backfillMessageSentAtMs(...args),
+  isStreamingPlaceholderText: (...args) => isStreamingPlaceholderText(...args),
+  getSessionKey: () => currentSessionKey,
+  getMessages: () => messages,
+});
+const {
+  ensureMessageArchiveLoaded,
+  readRawStoredMessagesForSession,
+  writeMessageArchive,
+  appendCompletedMessagesToArchive,
+  appendCompletedMessageToArchive,
+  flushMessageArchive,
+  exportHistoryArchiveForSession,
+  hydrateMessageArchives,
+  rememberReconciledHistory,
+} = historyArchiveClient;
+const LIVE_SESSION_SNAPSHOT_MAX = 8;
 /** 与 webchat 一致：主界面以 Gateway chat.history 为准 */
 const ENABLE_GATEWAY_HISTORY_SYNC = true;
 const PASSIVE_SESSION_REFRESH_MS = 350;
@@ -447,6 +479,1145 @@ const FORWARD_HISTORY_RETRY_MS = 400;
 const FORWARD_HISTORY_MAX_RETRIES = 5;
 
 let currentSessionKey = DEFAULT_SESSION_KEY;
+
+let settingsUi = null;
+let forwardUi = null;
+let attachmentsUi = null;
+const stage25 = new Proxy({}, {
+  get(_target, prop) {
+    if (settingsUi && typeof settingsUi[prop] === 'function') return settingsUi[prop];
+    if (forwardUi && typeof forwardUi[prop] === 'function') return forwardUi[prop];
+    if (attachmentsUi && typeof attachmentsUi[prop] === 'function') return attachmentsUi[prop];
+    return undefined;
+  },
+});
+function normalizeMessageSoundId(...args) { return stage25.normalizeMessageSoundId(...args); }
+function applyMessageSoundSettings(...args) { return stage25.applyMessageSoundSettings(...args); }
+function syncMessageSoundSelectEnabled(...args) { return stage25.syncMessageSoundSelectEnabled(...args); }
+function stopMessageSoundPreview(...args) { return stage25.stopMessageSoundPreview(...args); }
+function playMessageSoundPreview(...args) { return stage25.playMessageSoundPreview(...args); }
+function maybePlayNewMessageSound(...args) { return stage25.maybePlayNewMessageSound(...args); }
+function formatConnectionStatusMessage(...args) { return stage25.formatConnectionStatusMessage(...args); }
+function syncSettingsTestStatusLayout(...args) { return stage25.syncSettingsTestStatusLayout(...args); }
+function applyTokenlessSettingsUi(...args) { return stage25.applyTokenlessSettingsUi(...args); }
+function setSettingsStatus(...args) { return stage25.setSettingsStatus(...args); }
+function setSttSettingsStatus(...args) { return stage25.setSttSettingsStatus(...args); }
+function setSttRecordTestResult(...args) { return stage25.setSttRecordTestResult(...args); }
+function updateSttUninstallFooterVisibility(...args) { return stage25.updateSttUninstallFooterVisibility(...args); }
+function selectedSttProvider(...args) { return stage25.selectedSttProvider(...args); }
+function refreshSttUi(...args) { return stage25.refreshSttUi(...args); }
+function renderSttSettingsPanel(...args) { return stage25.renderSttSettingsPanel(...args); }
+function installSttFromSettings(...args) { return stage25.installSttFromSettings(...args); }
+function uninstallSttFromSettings(...args) { return stage25.uninstallSttFromSettings(...args); }
+function parseSendShortcut(...args) { return stage25.parseSendShortcut(...args); }
+function formatSendShortcut(...args) { return stage25.formatSendShortcut(...args); }
+function applySendShortcut(...args) { return stage25.applySendShortcut(...args); }
+function sendShortcutFromEvent(...args) { return stage25.sendShortcutFromEvent(...args); }
+function isComposerSendShortcut(...args) { return stage25.isComposerSendShortcut(...args); }
+function paintSendShortcutButton(...args) { return stage25.paintSendShortcutButton(...args); }
+function stopSendShortcutCapture(...args) { return stage25.stopSendShortcutCapture(...args); }
+function onSendShortcutCaptureKey(...args) { return stage25.onSendShortcutCaptureKey(...args); }
+function switchSettingsTab(...args) { return stage25.switchSettingsTab(...args); }
+function populateSettingsForm(...args) { return stage25.populateSettingsForm(...args); }
+function openSettingsModal(...args) { return stage25.openSettingsModal(...args); }
+function clearSttSettingsSession(...args) { return stage25.clearSttSettingsSession(...args); }
+function closeSettingsModal(...args) { return stage25.closeSettingsModal(...args); }
+function saveSettingsFromForm(...args) { return stage25.saveSettingsFromForm(...args); }
+function testSettingsConnection(...args) { return stage25.testSettingsConnection(...args); }
+function getForwardSourceText(...args) { return stage25.getForwardSourceText(...args); }
+function buildForwardSnapshot(...args) { return stage25.buildForwardSnapshot(...args); }
+function utf8ByteLength(...args) { return stage25.utf8ByteLength(...args); }
+function getMessageSelectableText(...args) { return stage25.getMessageSelectableText(...args); }
+function buildMessageCopyText(...args) { return stage25.buildMessageCopyText(...args); }
+function copyTextToClipboard(...args) { return stage25.copyTextToClipboard(...args); }
+function copyMessageAtIndex(...args) { return stage25.copyMessageAtIndex(...args); }
+function isMessageSelectable(...args) { return stage25.isMessageSelectable(...args); }
+function buildMergedForwardSnapshot(...args) { return stage25.buildMergedForwardSnapshot(...args); }
+function buildExportEntryForMessage(...args) { return stage25.buildExportEntryForMessage(...args); }
+function buildExportEntries(...args) { return stage25.buildExportEntries(...args); }
+function countMultiSelectSelection(...args) { return stage25.countMultiSelectSelection(...args); }
+function hasMultiSelectSelection(...args) { return stage25.hasMultiSelectSelection(...args); }
+function shouldUseMeetingMultiSelectBar(...args) { return stage25.shouldUseMeetingMultiSelectBar(...args); }
+function setMultiSelectActionEnabled(...args) { return stage25.setMultiSelectActionEnabled(...args); }
+function exportMessagesToWord(...args) { return stage25.exportMessagesToWord(...args); }
+function exportMessageAtIndex(...args) { return stage25.exportMessageAtIndex(...args); }
+function updateMultiSelectBar(...args) { return stage25.updateMultiSelectBar(...args); }
+function setMultiSelectMode(...args) { return stage25.setMultiSelectMode(...args); }
+function messageIndexFromRow(...args) { return stage25.messageIndexFromRow(...args); }
+function updateMultiSelectRowUI(...args) { return stage25.updateMultiSelectRowUI(...args); }
+function toggleMultiSelectIndex(...args) { return stage25.toggleMultiSelectIndex(...args); }
+function enterMultiSelectMode(...args) { return stage25.enterMultiSelectMode(...args); }
+function exitMultiSelectMode(...args) { return stage25.exitMultiSelectMode(...args); }
+function renderMessageSelectCheckHtml(...args) { return stage25.renderMessageSelectCheckHtml(...args); }
+function formatForwardForAgent(...args) { return stage25.formatForwardForAgent(...args); }
+function updateForwardPreviewEllipsis(...args) { return stage25.updateForwardPreviewEllipsis(...args); }
+function scheduleForwardPreviewEllipsisCheck(...args) { return stage25.scheduleForwardPreviewEllipsisCheck(...args); }
+function updateForwardSendButton(...args) { return stage25.updateForwardSendButton(...args); }
+function renderForwardAgentList(...args) { return stage25.renderForwardAgentList(...args); }
+function closeForwardModal(...args) { return stage25.closeForwardModal(...args); }
+function openForwardModalWithSnapshot(...args) { return stage25.openForwardModalWithSnapshot(...args); }
+function openForwardModal(...args) { return stage25.openForwardModal(...args); }
+function openForwardModalForSelection(...args) { return stage25.openForwardModalForSelection(...args); }
+function exportSelectedMessages(...args) { return stage25.exportSelectedMessages(...args); }
+function submitForward(...args) { return stage25.submitForward(...args); }
+function messageContextMenuJitterWindow(...args) { return stage25.messageContextMenuJitterWindow(...args); }
+function noteMessageContextMenuOpened(...args) { return stage25.noteMessageContextMenuOpened(...args); }
+function hideMessageContextMenuOnScroll(...args) { return stage25.hideMessageContextMenuOnScroll(...args); }
+function hideMessageContextMenu(...args) { return stage25.hideMessageContextMenu(...args); }
+function hideComposerContextMenu(...args) { return stage25.hideComposerContextMenu(...args); }
+function showComposerContextMenu(...args) { return stage25.showComposerContextMenu(...args); }
+function pasteIntoTextarea(...args) { return stage25.pasteIntoTextarea(...args); }
+function handleComposerContextAction(...args) { return stage25.handleComposerContextAction(...args); }
+function bindComposerInputContextMenu(...args) { return stage25.bindComposerInputContextMenu(...args); }
+function showMessageContextMenu(...args) { return stage25.showMessageContextMenu(...args); }
+function onContextMenuSurfaceClick(...args) { return stage25.onContextMenuSurfaceClick(...args); }
+function readFileAsDataUrl(...args) { return stage25.readFileAsDataUrl(...args); }
+function pendingAttachmentCount(...args) { return stage25.pendingAttachmentCount(...args); }
+function formatFileSize(...args) { return stage25.formatFileSize(...args); }
+function addPendingImageDataUrl(...args) { return stage25.addPendingImageDataUrl(...args); }
+function addPendingFileEntry(...args) { return stage25.addPendingFileEntry(...args); }
+function isImageDropFile(...args) { return stage25.isImageDropFile(...args); }
+function filesFromDataTransfer(...args) { return stage25.filesFromDataTransfer(...args); }
+function addDroppedFile(...args) { return stage25.addDroppedFile(...args); }
+function addPendingImage(...args) { return stage25.addPendingImage(...args); }
+function renderPendingAttachments(...args) { return stage25.renderPendingAttachments(...args); }
+function normalizeImageForUi(...args) { return stage25.normalizeImageForUi(...args); }
+function normalizeImageListForUi(...args) { return stage25.normalizeImageListForUi(...args); }
+function isFileDrag(...args) { return stage25.isFileDrag(...args); }
+function ingestDroppedFiles(...args) { return stage25.ingestDroppedFiles(...args); }
+function bindFileDrop(...args) { return stage25.bindFileDrop(...args); }
+function sttInputReady(...args) { return stage25.sttInputReady(...args); }
+function updateMicButtonState(...args) { return stage25.updateMicButtonState(...args); }
+function blobToBase64(...args) { return stage25.blobToBase64(...args); }
+function pickAudioMimeType(...args) { return stage25.pickAudioMimeType(...args); }
+function formatRecordTimer(...args) { return stage25.formatRecordTimer(...args); }
+function formatComposerRecordTimer(...args) { return stage25.formatComposerRecordTimer(...args); }
+function clearSttRecordTimer(...args) { return stage25.clearSttRecordTimer(...args); }
+function stopSttWaveform(...args) { return stage25.stopSttWaveform(...args); }
+function getSttWaveformSize(...args) { return stage25.getSttWaveformSize(...args); }
+function startSttWaveform(...args) { return stage25.startSttWaveform(...args); }
+function showSttRecordingOverlay(...args) { return stage25.showSttRecordingOverlay(...args); }
+function hideSttRecordingOverlay(...args) { return stage25.hideSttRecordingOverlay(...args); }
+function updateSttRecordTimerDisplay(...args) { return stage25.updateSttRecordTimerDisplay(...args); }
+function stopSttMedia(...args) { return stage25.stopSttMedia(...args); }
+function captureComposerSttInsertRange(...args) { return stage25.captureComposerSttInsertRange(...args); }
+function startSttRecording(...args) { return stage25.startSttRecording(...args); }
+function stopSttRecording(...args) { return stage25.stopSttRecording(...args); }
+function cancelSttRecording(...args) { return stage25.cancelSttRecording(...args); }
+function showComposerSttPending(...args) { return stage25.showComposerSttPending(...args); }
+function showSettingsSttTestPending(...args) { return stage25.showSettingsSttTestPending(...args); }
+function finalizeSttRecording(...args) { return stage25.finalizeSttRecording(...args); }
+function insertTextAtInputCursor(...args) { return stage25.insertTextAtInputCursor(...args); }
+function claimAttachItemActivate(...args) { return stage25.claimAttachItemActivate(...args); }
+
+const stage25Host = {
+  get MessageTimeApi() { return MessageTimeApi; },
+  resolveMessageOriginalSentTime,
+  formatGatewayEnvelopeTime,
+  get messagesEl() { return messagesEl; },
+  get inputEl() { return inputEl; },
+  get statusEl() { return statusEl; },
+  get debugPillEl() { return debugPillEl; },
+  get cmdPopup() { return cmdPopup; },
+  get composerPendingEl() { return composerPendingEl; },
+  get composerQuoteEl() { return composerQuoteEl; },
+  get composerQuoteTextEl() { return composerQuoteTextEl; },
+  get composerQuoteRemoveEl() { return composerQuoteRemoveEl; },
+  get meetingComposerQuoteEl() { return meetingComposerQuoteEl; },
+  get meetingComposerQuoteTextEl() { return meetingComposerQuoteTextEl; },
+  get meetingComposerQuoteRemoveEl() { return meetingComposerQuoteRemoveEl; },
+  get meetingQuoteSavedModal() { return meetingQuoteSavedModal; },
+  get meetingQuoteSavedOkBtn() { return meetingQuoteSavedOkBtn; },
+  get msgContextMenuEl() { return msgContextMenuEl; },
+  get composerContextMenuEl() { return composerContextMenuEl; },
+  get draftCapsuleEl() { return draftCapsuleEl; },
+  get draftCapsuleBtn() { return draftCapsuleBtn; },
+  get draftCapsuleMenu() { return draftCapsuleMenu; },
+  get DRAFT_CAPSULE_POS_KEY() { return DRAFT_CAPSULE_POS_KEY; },
+  get DRAFT_PREVIEW_WIDTH() { return DRAFT_PREVIEW_WIDTH; },
+  get copyEditDrafts() { return copyEditDrafts; },
+  set copyEditDrafts(value) { copyEditDrafts = value; },
+  get draftCapsuleSignature() { return draftCapsuleSignature; },
+  set draftCapsuleSignature(value) { draftCapsuleSignature = value; },
+  get modelBadge() { return modelBadge; },
+  get modelPickerBtn() { return modelPickerBtn; },
+  get modelPopup() { return modelPopup; },
+  get sessionControlsBtn() { return sessionControlsBtn; },
+  get sessionControlsPopup() { return sessionControlsPopup; },
+  get sessionControlsBadge() { return sessionControlsBadge; },
+  get channelPickerBtn() { return channelPickerBtn; },
+  get channelPopup() { return channelPopup; },
+  get permPickerBtn() { return permPickerBtn; },
+  get permPickerGlyph() { return permPickerGlyph; },
+  get permPopup() { return permPopup; },
+  get attachPickerBtn() { return attachPickerBtn; },
+  get attachPopup() { return attachPopup; },
+  get titlebarAgentBtn() { return titlebarAgentBtn; },
+  get titlebarAgentAvatar() { return titlebarAgentAvatar; },
+  get unreadAgentStackEl() { return unreadAgentStackEl; },
+  get composerHistoryBtn() { return composerHistoryBtn; },
+  get agentPopup() { return agentPopup; },
+  get contextMeter() { return contextMeter; },
+  get contextRingBtn() { return contextRingBtn; },
+  get contextRingFill() { return contextRingFill; },
+  get contextUsagePopover() { return contextUsagePopover; },
+  get settingsBtn() { return settingsBtn; },
+  get appMenuPopup() { return appMenuPopup; },
+  get settingsModal() { return settingsModal; },
+  get settingsCloseBtn() { return settingsCloseBtn; },
+  get settingsCancelBtn() { return settingsCancelBtn; },
+  get settingsSaveBtn() { return settingsSaveBtn; },
+  get settingsWsUrlInput() { return settingsWsUrlInput; },
+  get settingsTokenInput() { return settingsTokenInput; },
+  get settingsTokenToggle() { return settingsTokenToggle; },
+  get settingsTokenNote() { return settingsTokenNote; },
+  get settingsTokenField() { return settingsTokenField; },
+  get settingsTokenlessInput() { return settingsTokenlessInput; },
+  get settingsFormSnapshot() { return settingsFormSnapshot; },
+  set settingsFormSnapshot(value) { settingsFormSnapshot = value; },
+  get settingsSourceHint() { return settingsSourceHint; },
+  get settingsStatusEl() { return settingsStatusEl; },
+  get settingsTestBtn() { return settingsTestBtn; },
+  get settingsLaunchAtLogin() { return settingsLaunchAtLogin; },
+  get settingsShowMainOnLaunch() { return settingsShowMainOnLaunch; },
+  get settingsConciseMessages() { return settingsConciseMessages; },
+  get settingsAutoHandoff() { return settingsAutoHandoff; },
+  get composerHandoffBarEl() { return composerHandoffBarEl; },
+  get composerHandoffTextEl() { return composerHandoffTextEl; },
+  get handoffNowBtn() { return handoffNowBtn; },
+  get handoffCancelBtn() { return handoffCancelBtn; },
+  get settingsMessageSound() { return settingsMessageSound; },
+  get settingsMessageSoundSelect() { return settingsMessageSoundSelect; },
+  get settingsSoundPreviewBtn() { return settingsSoundPreviewBtn; },
+  get settingsSendShortcutBtn() { return settingsSendShortcutBtn; },
+  get settingsSendShortcutResetBtn() { return settingsSendShortcutResetBtn; },
+  get settingsSendShortcutNote() { return settingsSendShortcutNote; },
+  get MESSAGE_SOUNDS() { return MESSAGE_SOUNDS; },
+  get messageSoundEnabled() { return messageSoundEnabled; },
+  set messageSoundEnabled(value) { messageSoundEnabled = value; },
+  get messageSoundId() { return messageSoundId; },
+  set messageSoundId(value) { messageSoundId = value; },
+  get conciseMessages() { return conciseMessages; },
+  set conciseMessages(value) { conciseMessages = value; },
+  get autoHandoffEnabled() { return autoHandoffEnabled; },
+  set autoHandoffEnabled(value) { autoHandoffEnabled = value; },
+  get autoHandoffThreshold() { return autoHandoffThreshold; },
+  set autoHandoffThreshold(value) { autoHandoffThreshold = value; },
+  get sendShortcut() { return sendShortcut; },
+  set sendShortcut(value) { sendShortcut = value; },
+  get draftSendShortcut() { return draftSendShortcut; },
+  set draftSendShortcut(value) { draftSendShortcut = value; },
+  get sendShortcutCapturing() { return sendShortcutCapturing; },
+  set sendShortcutCapturing(value) { sendShortcutCapturing = value; },
+  get SEND_SHORTCUT_NOTE() { return SEND_SHORTCUT_NOTE; },
+  get soundedRunIds() { return soundedRunIds; },
+  get soundedTextKeys() { return soundedTextKeys; },
+  get forwardModal() { return forwardModal; },
+  get forwardAgentsListEl() { return forwardAgentsListEl; },
+  get forwardPreviewMetaEl() { return forwardPreviewMetaEl; },
+  get forwardPreviewScrollEl() { return forwardPreviewScrollEl; },
+  get forwardPreviewTextEl() { return forwardPreviewTextEl; },
+  get forwardPreviewEllipsisEl() { return forwardPreviewEllipsisEl; },
+  get forwardInputEl() { return forwardInputEl; },
+  get forwardCancelBtn() { return forwardCancelBtn; },
+  get forwardSendBtn() { return forwardSendBtn; },
+  get composerSendBtn() { return composerSendBtn; },
+  get composerBodyEl() { return composerBodyEl; },
+  get composerMultiselectEl() { return composerMultiselectEl; },
+  get multiselectHintEl() { return multiselectHintEl; },
+  get multiselectCancelBtn() { return multiselectCancelBtn; },
+  get multiselectExportBtn() { return multiselectExportBtn; },
+  get multiselectSendBtn() { return multiselectSendBtn; },
+  get meetingToolbarActionsEl() { return meetingToolbarActionsEl; },
+  get meetingToolbarMultiselectEl() { return meetingToolbarMultiselectEl; },
+  get meetingMultiselectHintEl() { return meetingMultiselectHintEl; },
+  get meetingMultiselectCancelBtn() { return meetingMultiselectCancelBtn; },
+  get meetingMultiselectExportBtn() { return meetingMultiselectExportBtn; },
+  get meetingMultiselectSendBtn() { return meetingMultiselectSendBtn; },
+  get micBtn() { return micBtn; },
+  get settingsSttHintEl() { return settingsSttHintEl; },
+  get settingsSttUnsupportedEl() { return settingsSttUnsupportedEl; },
+  get settingsSttInstallPanelEl() { return settingsSttInstallPanelEl; },
+  get settingsSttReadyPanelEl() { return settingsSttReadyPanelEl; },
+  get settingsSttComponentsEl() { return settingsSttComponentsEl; },
+  get settingsSttTotalEl() { return settingsSttTotalEl; },
+  get settingsSttInstallBtn() { return settingsSttInstallBtn; },
+  get settingsSttProgressEl() { return settingsSttProgressEl; },
+  get settingsSttProgressFillEl() { return settingsSttProgressFillEl; },
+  get settingsSttProgressTextEl() { return settingsSttProgressTextEl; },
+  get settingsSttStatusEl() { return settingsSttStatusEl; },
+  get settingsSttRecordBtn() { return settingsSttRecordBtn; },
+  get settingsSttRecordResultEl() { return settingsSttRecordResultEl; },
+  get settingsSttTimerEl() { return settingsSttTimerEl; },
+  get settingsSttResultEl() { return settingsSttResultEl; },
+  get settingsSttUninstallBtn() { return settingsSttUninstallBtn; },
+  get settingsSttUninstallBarEl() { return settingsSttUninstallBarEl; },
+  get settingsSttProviderLocal() { return settingsSttProviderLocal; },
+  get settingsSttProviderCloud() { return settingsSttProviderCloud; },
+  get settingsSttCloudEl() { return settingsSttCloudEl; },
+  get settingsSttCloudUrl() { return settingsSttCloudUrl; },
+  get settingsSttCloudModel() { return settingsSttCloudModel; },
+  get settingsSttCloudKey() { return settingsSttCloudKey; },
+  get settingsSttCloudKeyToggle() { return settingsSttCloudKeyToggle; },
+  get settingsSttCloudKeyNote() { return settingsSttCloudKeyNote; },
+  get settingsSttReadyMsgEl() { return settingsSttReadyMsgEl; },
+  get settingsTabGatewayBtn() { return settingsTabGatewayBtn; },
+  get settingsTabAppBtn() { return settingsTabAppBtn; },
+  get settingsTabSttBtn() { return settingsTabSttBtn; },
+  get settingsPanelGatewayEl() { return settingsPanelGatewayEl; },
+  get settingsPanelAppEl() { return settingsPanelAppEl; },
+  get settingsPanelSttEl() { return settingsPanelSttEl; },
+  get sttRecordingOverlay() { return sttRecordingOverlay; },
+  get sttRecordingWaveCanvas() { return sttRecordingWaveCanvas; },
+  get sttRecordingWaveWrap() { return sttRecordingWaveWrap; },
+  get sttRecordingStopBtn() { return sttRecordingStopBtn; },
+  get sttRecordingCancelBtn() { return sttRecordingCancelBtn; },
+  get composerSttBarEl() { return composerSttBarEl; },
+  get composerSttWaveCanvas() { return composerSttWaveCanvas; },
+  get composerSttTimerEl() { return composerSttTimerEl; },
+  get composerSttCancelBtn() { return composerSttCancelBtn; },
+  get composerSttStopBtn() { return composerSttStopBtn; },
+  get composerInputWrapEl() { return composerInputWrapEl; },
+  get auxModalDimEl() { return auxModalDimEl; },
+  get btwSideDockEl() { return btwSideDockEl; },
+  get btwSideQuestionEl() { return btwSideQuestionEl; },
+  get btwSideAnswerEl() { return btwSideAnswerEl; },
+  get btwSideCloseBtn() { return btwSideCloseBtn; },
+  get queueSideDockEl() { return queueSideDockEl; },
+  get queueSideMessageEl() { return queueSideMessageEl; },
+  get queueSideCloseBtn() { return queueSideCloseBtn; },
+  get activeSettingsTab() { return activeSettingsTab; },
+  set activeSettingsTab(value) { activeSettingsTab = value; },
+  get sttReady() { return sttReady; },
+  set sttReady(value) { sttReady = value; },
+  get sttProvider() { return sttProvider; },
+  set sttProvider(value) { sttProvider = value; },
+  get sttCloudReady() { return sttCloudReady; },
+  set sttCloudReady(value) { sttCloudReady = value; },
+  get sttRecording() { return sttRecording; },
+  set sttRecording(value) { sttRecording = value; },
+  get sttRecordingMode() { return sttRecordingMode; },
+  set sttRecordingMode(value) { sttRecordingMode = value; },
+  get sttMediaRecorder() { return sttMediaRecorder; },
+  set sttMediaRecorder(value) { sttMediaRecorder = value; },
+  get sttMediaStream() { return sttMediaStream; },
+  set sttMediaStream(value) { sttMediaStream = value; },
+  get sttAudioChunks() { return sttAudioChunks; },
+  set sttAudioChunks(value) { sttAudioChunks = value; },
+  get sttRecordTimer() { return sttRecordTimer; },
+  set sttRecordTimer(value) { sttRecordTimer = value; },
+  get sttRecordStartedAt() { return sttRecordStartedAt; },
+  set sttRecordStartedAt(value) { sttRecordStartedAt = value; },
+  get sttRecordMaxSec() { return sttRecordMaxSec; },
+  set sttRecordMaxSec(value) { sttRecordMaxSec = value; },
+  get sttRecordingDiscard() { return sttRecordingDiscard; },
+  set sttRecordingDiscard(value) { sttRecordingDiscard = value; },
+  get sttAudioContext() { return sttAudioContext; },
+  set sttAudioContext(value) { sttAudioContext = value; },
+  get sttAnalyser() { return sttAnalyser; },
+  set sttAnalyser(value) { sttAnalyser = value; },
+  get sttWaveformRaf() { return sttWaveformRaf; },
+  set sttWaveformRaf(value) { sttWaveformRaf = value; },
+  get STT_WAVEFORM_POINTS() { return STT_WAVEFORM_POINTS; },
+  get STT_WAVEFORM_DRAW_MS() { return STT_WAVEFORM_DRAW_MS; },
+  get STT_WAVEFORM_AMP() { return STT_WAVEFORM_AMP; },
+  get STT_WAVEFORM_PEAK_FLOOR() { return STT_WAVEFORM_PEAK_FLOOR; },
+  get STT_WAVEFORM_PEAK_DECAY() { return STT_WAVEFORM_PEAK_DECAY; },
+  get STT_WAVEFORM_SILENCE_RMS() { return STT_WAVEFORM_SILENCE_RMS; },
+  get COMPOSER_INPUT_PLACEHOLDER() { return COMPOSER_INPUT_PLACEHOLDER; },
+  get STT_RECOGNIZING_HINT() { return STT_RECOGNIZING_HINT; },
+  get SETTINGS_STT_RESULT_PLACEHOLDER() { return SETTINGS_STT_RESULT_PLACEHOLDER; },
+  get sttComposerPendingActive() { return sttComposerPendingActive; },
+  set sttComposerPendingActive(value) { sttComposerPendingActive = value; },
+  get btwPendingRunId() { return btwPendingRunId; },
+  set btwPendingRunId(value) { btwPendingRunId = value; },
+  get btwDismissKeyHandler() { return btwDismissKeyHandler; },
+  set btwDismissKeyHandler(value) { btwDismissKeyHandler = value; },
+  get btwAuxDimActive() { return btwAuxDimActive; },
+  set btwAuxDimActive(value) { btwAuxDimActive = value; },
+  get btwUserDismissed() { return btwUserDismissed; },
+  set btwUserDismissed(value) { btwUserDismissed = value; },
+  get INPUT_HISTORY_MAX() { return INPUT_HISTORY_MAX; },
+  get inputHistory() { return inputHistory; },
+  get inputHistoryIndex() { return inputHistoryIndex; },
+  set inputHistoryIndex(value) { inputHistoryIndex = value; },
+  get inputHistoryDraft() { return inputHistoryDraft; },
+  set inputHistoryDraft(value) { inputHistoryDraft = value; },
+  get inputHistorySuppressInput() { return inputHistorySuppressInput; },
+  set inputHistorySuppressInput(value) { inputHistorySuppressInput = value; },
+  get cmdPopupActiveIndex() { return cmdPopupActiveIndex; },
+  set cmdPopupActiveIndex(value) { cmdPopupActiveIndex = value; },
+  get pendingModelUpdate() { return pendingModelUpdate; },
+  set pendingModelUpdate(value) { pendingModelUpdate = value; },
+  get currentModelQualified() { return currentModelQualified; },
+  set currentModelQualified(value) { currentModelQualified = value; },
+  get modelCatalogCache() { return modelCatalogCache; },
+  set modelCatalogCache(value) { modelCatalogCache = value; },
+  get modelCatalogAgentId() { return modelCatalogAgentId; },
+  set modelCatalogAgentId(value) { modelCatalogAgentId = value; },
+  get modelCatalogExpiresAt() { return modelCatalogExpiresAt; },
+  set modelCatalogExpiresAt(value) { modelCatalogExpiresAt = value; },
+  get MODEL_CATALOG_TTL_MS() { return MODEL_CATALOG_TTL_MS; },
+  get SLASH_COMMANDS() { return SLASH_COMMANDS; },
+  getDebugMode,
+  normalizeDebugMode,
+  get debugMode() { return debugMode; },
+  set debugMode(value) { debugMode = value; },
+  applyLocalDebugMode,
+  debugEvent,
+  get messages() { return messages; },
+  set messages(value) { messages = value; },
+  get nextMessageId() { return nextMessageId; },
+  set nextMessageId(value) { nextMessageId = value; },
+  allocMessageId,
+  isToolTimelineMessage,
+  resetChatTimeline,
+  get chatTimeline() { return chatTimeline; },
+  set chatTimeline(value) { chatTimeline = value; },
+  purgeStreamingAssistantForRun,
+  ensureChatTimeline,
+  applyGatewayToolEvent,
+  get busy() { return busy; },
+  set busy(value) { busy = value; },
+  get connected() { return connected; },
+  set connected(value) { connected = value; },
+  get pendingImages() { return pendingImages; },
+  set pendingImages(value) { pendingImages = value; },
+  get pendingFiles() { return pendingFiles; },
+  set pendingFiles(value) { pendingFiles = value; },
+  get currentRunId() { return currentRunId; },
+  set currentRunId(value) { currentRunId = value; },
+  get activeRunId() { return activeRunId; },
+  set activeRunId(value) { activeRunId = value; },
+  get pendingOutbound() { return pendingOutbound; },
+  set pendingOutbound(value) { pendingOutbound = value; },
+  get QUEUE_INTER_MS() { return QUEUE_INTER_MS; },
+  get ALLOWED_IMAGE_MIMES() { return ALLOWED_IMAGE_MIMES; },
+  get IMAGE_FILE_EXTENSIONS() { return IMAGE_FILE_EXTENSIONS; },
+  get MAX_PENDING_IMAGES() { return MAX_PENDING_IMAGES; },
+  get MAX_PENDING_FILES() { return MAX_PENDING_FILES; },
+  get MAX_PENDING_ATTACHMENTS() { return MAX_PENDING_ATTACHMENTS; },
+  get userAborted() { return userAborted; },
+  set userAborted(value) { userAborted = value; },
+  get pendingQuote() { return pendingQuote; },
+  set pendingQuote(value) { pendingQuote = value; },
+  get meetingOwnerQuote() { return meetingOwnerQuote; },
+  set meetingOwnerQuote(value) { meetingOwnerQuote = value; },
+  get contextMenuTargetIndex() { return contextMenuTargetIndex; },
+  set contextMenuTargetIndex(value) { contextMenuTargetIndex = value; },
+  get composerContextMenuTarget() { return composerContextMenuTarget; },
+  set composerContextMenuTarget(value) { composerContextMenuTarget = value; },
+  get contextMenuSource() { return contextMenuSource; },
+  set contextMenuSource(value) { contextMenuSource = value; },
+  get forwardTargetMessage() { return forwardTargetMessage; },
+  set forwardTargetMessage(value) { forwardTargetMessage = value; },
+  get forwardSelectedAgentIds() { return forwardSelectedAgentIds; },
+  set forwardSelectedAgentIds(value) { forwardSelectedAgentIds = value; },
+  get forwardBatchMode() { return forwardBatchMode; },
+  set forwardBatchMode(value) { forwardBatchMode = value; },
+  get forwardSubmitInFlight() { return forwardSubmitInFlight; },
+  set forwardSubmitInFlight(value) { forwardSubmitInFlight = value; },
+  get multiSelectMode() { return multiSelectMode; },
+  set multiSelectMode(value) { multiSelectMode = value; },
+  get multiSelectedIndices() { return multiSelectedIndices; },
+  set multiSelectedIndices(value) { multiSelectedIndices = value; },
+  get LOCAL_USER_LABEL() { return LOCAL_USER_LABEL; },
+  get BATCH_FORWARD_SOFT_WARN_BYTES() { return BATCH_FORWARD_SOFT_WARN_BYTES; },
+  get BATCH_FORWARD_HARD_MAX_BYTES() { return BATCH_FORWARD_HARD_MAX_BYTES; },
+  get STORAGE_PREFIX() { return STORAGE_PREFIX; },
+  get LEGACY_STORAGE_KEY() { return LEGACY_STORAGE_KEY; },
+  get DEFAULT_SESSION_KEY() { return DEFAULT_SESSION_KEY; },
+  get shellMainKey() { return shellMainKey; },
+  set shellMainKey(value) { shellMainKey = value; },
+  get shellSessionKeyByAgent() { return shellSessionKeyByAgent; },
+  get STREAM_RENDER_MIN_MS() { return STREAM_RENDER_MIN_MS; },
+  get ENABLE_LOCAL_MESSAGE_SAVE() { return ENABLE_LOCAL_MESSAGE_SAVE; },
+  get historyArchiveClient() { return historyArchiveClient; },
+  get ensureMessageArchiveLoaded() { return ensureMessageArchiveLoaded; },
+  get readRawStoredMessagesForSession() { return readRawStoredMessagesForSession; },
+  get writeMessageArchive() { return writeMessageArchive; },
+  get appendCompletedMessagesToArchive() { return appendCompletedMessagesToArchive; },
+  get appendCompletedMessageToArchive() { return appendCompletedMessageToArchive; },
+  get flushMessageArchive() { return flushMessageArchive; },
+  get exportHistoryArchiveForSession() { return exportHistoryArchiveForSession; },
+  get hydrateMessageArchives() { return hydrateMessageArchives; },
+  get rememberReconciledHistory() { return rememberReconciledHistory; },
+  get LIVE_SESSION_SNAPSHOT_MAX() { return LIVE_SESSION_SNAPSHOT_MAX; },
+  get ENABLE_GATEWAY_HISTORY_SYNC() { return ENABLE_GATEWAY_HISTORY_SYNC; },
+  get PASSIVE_SESSION_REFRESH_MS() { return PASSIVE_SESSION_REFRESH_MS; },
+  get FORWARD_HISTORY_RETRY_MS() { return FORWARD_HISTORY_RETRY_MS; },
+  get FORWARD_HISTORY_MAX_RETRIES() { return FORWARD_HISTORY_MAX_RETRIES; },
+  get currentSessionKey() { return currentSessionKey; },
+  set currentSessionKey(value) { currentSessionKey = value; },
+  get currentAgentId() { return currentAgentId; },
+  set currentAgentId(value) { currentAgentId = value; },
+  get chatScopeEpoch() { return chatScopeEpoch; },
+  set chatScopeEpoch(value) { chatScopeEpoch = value; },
+  get sessionSwitchSettling() { return sessionSwitchSettling; },
+  set sessionSwitchSettling(value) { sessionSwitchSettling = value; },
+  get agentSwitchToken() { return agentSwitchToken; },
+  set agentSwitchToken(value) { agentSwitchToken = value; },
+  get channelSwitchToken() { return channelSwitchToken; },
+  set channelSwitchToken(value) { channelSwitchToken = value; },
+  get channelLabelHold() { return channelLabelHold; },
+  set channelLabelHold(value) { channelLabelHold = value; },
+  get liveSessionSnapshots() { return liveSessionSnapshots; },
+  get agentCatalog() { return agentCatalog; },
+  set agentCatalog(value) { agentCatalog = value; },
+  get passiveSessionRefreshTimers() { return passiveSessionRefreshTimers; },
+  get streamRenderTimer() { return streamRenderTimer; },
+  set streamRenderTimer(value) { streamRenderTimer = value; },
+  get streamRenderRunId() { return streamRenderRunId; },
+  set streamRenderRunId(value) { streamRenderRunId = value; },
+  get streamPaintRaf() { return streamPaintRaf; },
+  set streamPaintRaf(value) { streamPaintRaf = value; },
+  get streamPaintTimer() { return streamPaintTimer; },
+  set streamPaintTimer(value) { streamPaintTimer = value; },
+  get lastStreamRenderAt() { return lastStreamRenderAt; },
+  set lastStreamRenderAt(value) { lastStreamRenderAt = value; },
+  get STREAM_PAINT_MIN_MS() { return STREAM_PAINT_MIN_MS; },
+  get MAX_DROPPED_FILE_BYTES() { return MAX_DROPPED_FILE_BYTES; },
+  escapeHtml,
+  get INLINE_EMOJI_SEGMENT_RE() { return INLINE_EMOJI_SEGMENT_RE; },
+  get INLINE_EMOJI_SPLIT_RE() { return INLINE_EMOJI_SPLIT_RE; },
+  wrapInlineEmojisForHtml,
+  getMarkedParser,
+  wrapMarkdownTables,
+  get RICH_HTML_PURIFY_CONFIG() { return RICH_HTML_PURIFY_CONFIG; },
+  sanitizeRichHtml,
+  get EMOJI_SPAN_SPLIT_RE() { return EMOJI_SPAN_SPLIT_RE; },
+  escapeMarkupOutsideEmojiSpans,
+  parseMarkdown,
+  shouldUseStreamingPlainText,
+  runIdsMatch,
+  findStreamingMessageByRunId,
+  normalizeStreamingFlags,
+  get MARKDOWN_SYNC_CHARS() { return MARKDOWN_SYNC_CHARS; },
+  get renderEpoch() { return renderEpoch; },
+  set renderEpoch(value) { renderEpoch = value; },
+  get historyPaint() { return historyPaint; },
+  set historyPaint(value) { historyPaint = value; },
+  renderMessageContent,
+  get IMAGE_ONLY_CAPTIONS() { return IMAGE_ONLY_CAPTIONS; },
+  get ATTACHMENT_ONLY_CAPTIONS() { return ATTACHMENT_ONLY_CAPTIONS; },
+  isAttachmentPlaceholder,
+  isStreamingPlaceholderText,
+  streamingTextForMerge,
+  get DEFAULT_INPUT_HEIGHT() { return DEFAULT_INPUT_HEIGHT; },
+  get composerEl() { return composerEl; },
+  get emojiBtn() { return emojiBtn; },
+  get emojiPickerEl() { return emojiPickerEl; },
+  get composerResized() { return composerResized; },
+  set composerResized(value) { composerResized = value; },
+  composerIsDetached,
+  viewFor,
+  resetInputHeight,
+  get streamPollTimer() { return streamPollTimer; },
+  set streamPollTimer(value) { streamPollTimer = value; },
+  get streamPollStableCount() { return streamPollStableCount; },
+  set streamPollStableCount(value) { streamPollStableCount = value; },
+  get sessionWatchTimer() { return sessionWatchTimer; },
+  set sessionWatchTimer(value) { sessionWatchTimer = value; },
+  get lastSyncedHistorySignature() { return lastSyncedHistorySignature; },
+  set lastSyncedHistorySignature(value) { lastSyncedHistorySignature = value; },
+  get externalSessionRunId() { return externalSessionRunId; },
+  set externalSessionRunId(value) { externalSessionRunId = value; },
+  get lastSessionSyncAt() { return lastSessionSyncAt; },
+  set lastSessionSyncAt(value) { lastSessionSyncAt = value; },
+  get syncHistoryChain() { return syncHistoryChain; },
+  set syncHistoryChain(value) { syncHistoryChain = value; },
+  get SESSION_WATCH_MS() { return SESSION_WATCH_MS; },
+  get SESSION_SYNC_MIN_MS() { return SESSION_SYNC_MIN_MS; },
+  renderMessageFilesHtml,
+  getQuotePreviewLine,
+  getActiveMessages,
+  getMeetingMessagesEl,
+  get SCROLL_BOTTOM_SLOP() { return SCROLL_BOTTOM_SLOP; },
+  get scrollBottomBtn() { return scrollBottomBtn; },
+  get scrollPinned() { return scrollPinned; },
+  get suppressScrollPinUpdate() { return suppressScrollPinUpdate; },
+  set suppressScrollPinUpdate(value) { suppressScrollPinUpdate = value; },
+  activeMessageList,
+  isMessageListPinned,
+  isMessageListNearBottom,
+  positionScrollBottomButton,
+  syncScrollBottomButton,
+  pinMessageList,
+  markMessageListPinned,
+  settleMessageListScroll,
+  onMessageListScroll,
+  bindMessageListScrollPin,
+  renderActiveMessageView,
+  buildMessageRow,
+  splitMarkdownPieces,
+  get deferredMarkdownHtml() { return deferredMarkdownHtml; },
+  upgradeDeferredMarkdown,
+  get abortEchoRunId() { return abortEchoRunId; },
+  set abortEchoRunId(value) { abortEchoRunId = value; },
+  plainBubbleText,
+  isUnconfirmedUserSend,
+  removeStopTimeDuplicate,
+  messageRowPlanEntry,
+  planMessageRender,
+  get renderedMessagePlan() { return renderedMessagePlan; },
+  set renderedMessagePlan(value) { renderedMessagePlan = value; },
+  render,
+  paintOlderHistoryIfNeeded,
+  getMessageAuthorLabel,
+  extractQuoteTextFromMessage,
+  buildClientReplyToMeta,
+  formatQuoteForAgent,
+  formatOutboundUserText,
+  parseSenderMetadataFromOutbound,
+  get QUOTE_START_MARKER() { return QUOTE_START_MARKER; },
+  get QUOTE_END_MARKER() { return QUOTE_END_MARKER; },
+  get FORWARD_START_MARKER() { return FORWARD_START_MARKER; },
+  get FORWARD_END_MARKER() { return FORWARD_END_MARKER; },
+  extractMarkedBlock,
+  parseStoredQuoteMessage,
+  parseStoredForwardMessage,
+  extractReplyTextFromOutbound,
+  extractCommentTextFromForwardOutbound,
+  resolveMessageForwardRef,
+  getUserMessageDisplayText,
+  normalizeUserMessageRecord,
+  normalizeUserMessagePlainText,
+  userMessageTextsMatch,
+  messageIsForward,
+  userMessagesSameEvent,
+  userMessagesEquivalent,
+  findLocalUserMessageForServer,
+  quoteNeedsExpandToggle,
+  renderQuoteRefHtml,
+  toggleQuoteCard,
+  renderMeetingComposerQuote,
+  clearMeetingOwnerQuote,
+  showMeetingQuoteSavedModal,
+  hideMeetingQuoteSavedModal,
+  renderComposerQuote,
+  clearPendingQuote,
+  setPendingQuoteFromMessage,
+  openMeetingSetupForDraft,
+  openMeetingSetupForMessage,
+  openMeetingFromMessage,
+  openCopyEditFromMessage,
+  visibleCopyEditDrafts,
+  clipDraftPreview,
+  formatDraftTime,
+  hideDraftCapsuleMenu,
+  clampDraftCapsule,
+  restoreDraftCapsulePosition,
+  renderDraftCapsule,
+  refreshCopyEditDrafts,
+  setCopyEditDrafts,
+  openCopyEditDraft,
+  toggleDraftCapsuleMenu,
+  bindDraftCapsule,
+  deliverCopyEditPrompt,
+  applyHistoryQuote,
+  applyHistoryMessageAction,
+  get messageContextMenuOpenedAt() { return messageContextMenuOpenedAt; },
+  set messageContextMenuOpenedAt(value) { messageContextMenuOpenedAt = value; },
+  get messageContextMenuScrollAnchor() { return messageContextMenuScrollAnchor; },
+  set messageContextMenuScrollAnchor(value) { messageContextMenuScrollAnchor = value; },
+  renderMessageBubbleContent,
+  assistantTextsMatch,
+  getAssistantMessageBeforeTarget,
+  getLastFinalizedAssistantText,
+  shouldApplyHistoryStreamText,
+  findUserMessageBeforeTarget,
+  findRelevantAssistantFromHistory,
+  adoptConciseLivePreview,
+  dedupeAssistantMessages,
+  collapseAssistantPrefixes,
+  isAssistantReplyComplete,
+  findPassiveStreamingTarget,
+  findExternalStreamingTarget,
+  stripForwardMetadataEnvelope,
+  isForwardLikeUserText,
+  extractForwardScopeContentFromText,
+  forwardUserMessageFingerprint,
+  historyForwardFingerprintsMatch,
+  dedupeForwardUserMessages,
+  dedupeAdjacentUserMessages,
+  get EXEC_COMPLETION_NOTICE_RE() { return EXEC_COMPLETION_NOTICE_RE; },
+  isExecCompletionNoticeText,
+  isProcessAssistantMessage,
+  orderHistoryByTime,
+  dropSettledPendingUserEchoes,
+  finalizeHistoryMessages,
+  backfillMessageSentAtMs,
+  rememberLiveSessionSnapshot,
+  mergeArchiveRecords,
+  syncCurrentRunIdFromMessages,
+  historyMessagesMatch,
+  isKnownInHistory,
+  reattachInFlightStreaming,
+  pendingUserMatchesIncoming,
+  claimPendingUserForServerMessage,
+  absorbServerMessages,
+  syncedArchiveList,
+  buildDisplayHistoryFromGateway,
+  clearStaleStreamingState,
+  resetOutboundChatState,
+  isStopCommand,
+  isBtwSlashCommand,
+  parseDebugCommand,
+  handleDebugCommand,
+  parseBtwQuestion,
+  setBtwAuxDim,
+  positionBtwSideDock,
+  formatQueueSidePreview,
+  dismissQueueSideCard,
+  showQueueSideCard,
+  clearPendingOutbound,
+  cancelPendingOutbound,
+  unbindBtwDismissKeys,
+  dismissBtwSideCard,
+  bindBtwDismissKeys,
+  showBtwSideCard,
+  handleBtwSideResult,
+  sendBtw,
+  handleStopCommand,
+  applyLoadedSessionKey,
+  splitMessageForSend,
+  messageClockLabel,
+  now,
+  messagesStorageKey,
+  parseAgentIdFromSessionKey,
+  get UNREAD_AGENTS_STORAGE_KEY() { return UNREAD_AGENTS_STORAGE_KEY; },
+  readStoredUnreadAgentIds,
+  get unreadAgentIds() { return unreadAgentIds; },
+  set unreadAgentIds(value) { unreadAgentIds = value; },
+  saveUnreadAgentIds,
+  sessionChatHasVisibleText,
+  rememberShellMainKey,
+  shellSessionKeyForAgent,
+  visibleUnreadAgentId,
+  noteUnreadAgentFromSessionChat,
+  isTrackableUnreadAgent,
+  pruneUnreadAgentsToCatalog,
+  get messageSoundPreviewToken() { return messageSoundPreviewToken; },
+  set messageSoundPreviewToken(value) { messageSoundPreviewToken = value; },
+  get messageSoundPreviewAudio() { return messageSoundPreviewAudio; },
+  set messageSoundPreviewAudio(value) { messageSoundPreviewAudio = value; },
+  markAgentUnread,
+  clearAgentUnread,
+  refreshOpenAgentPopup,
+  renderUnreadAgentStack,
+  formatAgentLabel,
+  updateAgentTitleLabel,
+  openMessageHistoryWindow,
+  applyAgentCatalog,
+  getAgentCatalogList,
+  handleAgentsCatalogUpdated,
+  getCurrentAgentInfo,
+  agentAvatarFallbackText,
+  isEmojiLike,
+  buildAgentAvatarInner,
+  renderMessageAvatarHtml,
+  loadAgentCatalog,
+  setStatus,
+  syncMemoryToArchive,
+  loadMessages,
+  readStoredMessagesForSession,
+  stripInboundExternalMessages,
+  mergePassiveSessionFromGateway,
+  schedulePassiveSessionRefresh,
+  refreshSessionFromGateway,
+  commitSessionMessages,
+  refreshForwardTargetSessions,
+  openExecAgentAfterMeetingForward,
+  updateStreamingBubble,
+  isLocalOwnedActiveRun,
+  stopSessionWatch,
+  composerHasFocus,
+  get lastComposerEditAt() { return lastComposerEditAt; },
+  set lastComposerEditAt(value) { lastComposerEditAt = value; },
+  get COMPOSER_EDIT_QUIET_MS() { return COMPOSER_EDIT_QUIET_MS; },
+  noteComposerEdit,
+  composerIsBeingEdited,
+  tickSessionWatch,
+  startSessionWatch,
+  get lastOwnedRunFinishedAt() { return lastOwnedRunFinishedAt; },
+  set lastOwnedRunFinishedAt(value) { lastOwnedRunFinishedAt = value; },
+  continuationExtendsShown,
+  applyCurrentSessionContinuation,
+  applyGatewaySessionChat,
+  findAssistantStreamTarget,
+  paintStreamingBubble,
+  scheduleStreamingUpdate,
+  applyStreamingDelta,
+  userMessageHasPayload,
+  toChatPayload,
+  historySignature,
+  syncHistoryFromGateway,
+  historyViewMovedOn,
+  reconcileOpenSessionTail,
+  gatewayTailWouldInterruptLiveRun,
+  syncHistoryFromGatewayOnce,
+  stopStreamHistoryPoll,
+  pollExternalStreamHistoryOnce,
+  startExternalStreamHistoryPoll,
+  resumeInterruptedSession,
+  finishAssistant,
+  formatAgentCurrentModel,
+  formatModelShortName,
+  formatCatalogEntryLabel,
+  formatCatalogEntryQualified,
+  setModelBadgeText,
+  get handoffUi() { return handoffUi; },
+  get refreshHandoffBarForAgent() { return refreshHandoffBarForAgent; },
+  get cancelHandoffCountdown() { return cancelHandoffCountdown; },
+  get applyAutoHandoffSettings() { return applyAutoHandoffSettings; },
+  get executeSessionHandoff() { return executeSessionHandoff; },
+  get maybeScheduleAutoHandoff() { return maybeScheduleAutoHandoff; },
+  get updateContextMeter() { return updateContextMeter; },
+  get hideContextUsagePopup() { return hideContextUsagePopup; },
+  get showContextUsagePopup() { return showContextUsagePopup; },
+  refreshSessionInfo,
+  refreshCurrentModelBadge,
+  loadModelCatalog,
+  handleModelsCatalogUpdated,
+  hideAgentPopup,
+  buildAgentPopupItem,
+  buildMeetingPopupItem,
+  renderAgentPopup,
+  showAgentPopup,
+  stampMessagesToCurrentScope,
+  applyCachedAgentChrome,
+  showSessionMessages,
+  assistantTextCovers,
+  lastAssistantMessage,
+  adoptBackgroundRun,
+  switchToAgent,
+  refreshAgentTitleFromGateway,
+  setSessionControlsBadgeText,
+  formatSessionControlsBadge,
+  refreshSessionControlsBadge,
+  hideSessionControlsPopup,
+  get PERMISSION_DOCS_URL() { return PERMISSION_DOCS_URL; },
+  get PERMISSION_MODE_LABEL() { return PERMISSION_MODE_LABEL; },
+  get PERMISSION_CHOICES() { return PERMISSION_CHOICES; },
+  get sessionPermissionState() { return sessionPermissionState; },
+  set sessionPermissionState(value) { sessionPermissionState = value; },
+  get permissionBusy() { return permissionBusy; },
+  set permissionBusy(value) { permissionBusy = value; },
+  get permissionPopupError() { return permissionPopupError; },
+  set permissionPopupError(value) { permissionPopupError = value; },
+  get permissionRefreshTimer() { return permissionRefreshTimer; },
+  set permissionRefreshTimer(value) { permissionRefreshTimer = value; },
+  get PERMISSION_ICON_SRC() { return PERMISSION_ICON_SRC; },
+  permissionIconSrc,
+  permissionCheckSvg,
+  formatDefaultPermissionTitle,
+  permissionChoiceTitle,
+  permissionSelectionGlyph,
+  applyPermissionButton,
+  renderPermissionPopup,
+  get attachFitting() { return attachFitting; },
+  set attachFitting(value) { attachFitting = value; },
+  hideAttachPopup,
+  placeAttachPopup,
+  get composerPopupFitting() { return composerPopupFitting; },
+  set composerPopupFitting(value) { composerPopupFitting = value; },
+  get composerPopupFitAgain() { return composerPopupFitAgain; },
+  set composerPopupFitAgain(value) { composerPopupFitAgain = value; },
+  releaseComposerPopupFit,
+  fitComposerPopup,
+  showAttachPopup,
+  hidePermissionPopup,
+  refreshSessionPermission,
+  scheduleSessionPermissionRefresh,
+  showPermissionPopup,
+  selectSessionPermission,
+  resolveThinkingSliderIndex,
+  updateThinkingSliderUi,
+  renderThinkingSliderSection,
+  renderSpeedSegmentSection,
+  renderSessionControlsPopup,
+  showSessionControlsPopup,
+  selectSessionControl,
+  hideModelPopup,
+  catalogEntryGroup,
+  appendModelPopupItem,
+  renderModelPopup,
+  showModelPopup,
+  selectModel,
+  updateModelBadge,
+  get currentHistoryReady() { return currentHistoryReady; },
+  set currentHistoryReady(value) { currentHistoryReady = value; },
+  get HISTORY_WARM_FRESH_MS() { return HISTORY_WARM_FRESH_MS; },
+  get historyWarmedAt() { return historyWarmedAt; },
+  get historyWarmCursor() { return historyWarmCursor; },
+  set historyWarmCursor(value) { historyWarmCursor = value; },
+  get historyWarmTimer() { return historyWarmTimer; },
+  set historyWarmTimer(value) { historyWarmTimer = value; },
+  get historyWarmPassRunning() { return historyWarmPassRunning; },
+  set historyWarmPassRunning(value) { historyWarmPassRunning = value; },
+  startIdleWarmup,
+  warmOtherAgentHistories,
+  tickIdleWarmup,
+  checkConnection,
+  composerHasSendableContent,
+  updateComposerSendBtn,
+  get runActivityEl() { return runActivityEl; },
+  get runActivityToggle() { return runActivityToggle; },
+  get runActivityTimeEl() { return runActivityTimeEl; },
+  get runActivityLineEl() { return runActivityLineEl; },
+  get runActivityPanel() { return runActivityPanel; },
+  get runActivityLogEl() { return runActivityLogEl; },
+  get runActivityTimer() { return runActivityTimer; },
+  set runActivityTimer(value) { runActivityTimer = value; },
+  get runActivityStarted() { return runActivityStarted; },
+  set runActivityStarted(value) { runActivityStarted = value; },
+  get runActivityEntries() { return runActivityEntries; },
+  set runActivityEntries(value) { runActivityEntries = value; },
+  get runActivityExpanded() { return runActivityExpanded; },
+  set runActivityExpanded(value) { runActivityExpanded = value; },
+  get toolHold() { return toolHold; },
+  set toolHold(value) { toolHold = value; },
+  get toolHoldRunId() { return toolHoldRunId; },
+  set toolHoldRunId(value) { toolHoldRunId = value; },
+  get toolHoldTouchedAt() { return toolHoldTouchedAt; },
+  set toolHoldTouchedAt(value) { toolHoldTouchedAt = value; },
+  toolsRunning,
+  toolHoldFresh,
+  rememberToolHold,
+  formatRunActivityElapsed,
+  syncRunActivityPanelHeight,
+  paintRunActivityLog,
+  paintRunActivity,
+  expandRunActivity,
+  collapseRunActivity,
+  startRunActivity,
+  stopRunActivity,
+  noteRunActivityTools,
+  applyAgentLifecycle,
+  setBusy,
+  abortedAssistantShouldDrop,
+  abortRun,
+  isCommandPopupVisible,
+  getSlashCommandToken,
+  getSlashCommandArgs,
+  isExactSlashCommandToken,
+  shouldApplyCommandPopupSelection,
+  syncCommandPopupForInput,
+  getCommandPopupItems,
+  setCommandPopupActiveIndex,
+  applyCommandSelection,
+  navigateCommandPopup,
+  selectActiveCommandPopupItem,
+  showCommandPopup,
+  hideCommandPopup,
+  get CARET_MIRROR_STYLE_PROPS() { return CARET_MIRROR_STYLE_PROPS; },
+  measureCaretLineTops,
+  caretLineThreshold,
+  isCaretOnFirstLine,
+  isCaretOnLastLine,
+  rememberSentInput,
+  applyInputHistoryValue,
+  navigateInputHistory,
+  send,
+  runStream,
+  processQueue,
+  ensureBackgroundSnapshot,
+  applyBackgroundOwnedText,
+  applyBackgroundOwnedTerminal,
+  ownedEventSessionKey,
+  get composerHeightFrame() { return composerHeightFrame; },
+  set composerHeightFrame(value) { composerHeightFrame = value; },
+  scheduleComposerInputHeight,
+  get EMOJI_CATEGORIES() { return EMOJI_CATEGORIES; },
+  buildEmojiPicker,
+  normalizeUtf16CaretIndex,
+  insertEmojiAtCursor,
+  positionEmojiPicker,
+  showEmojiPicker,
+  hideEmojiPicker,
+  toggleEmojiPicker,
+  get agentFilesBtn() { return agentFilesBtn; },
+  get attachItemActivatedAt() { return attachItemActivatedAt; },
+  set attachItemActivatedAt(value) { attachItemActivatedAt = value; },
+  onShellSurfaceClick,
+  onShellSurfaceKeydown,
+  get sttInsertRange() { return sttInsertRange; },
+  set sttInsertRange(value) { sttInsertRange = value; },
+  get channelPopupCatalog() { return channelPopupCatalog; },
+  set channelPopupCatalog(value) { channelPopupCatalog = value; },
+  get channelPickerLabelEpoch() { return channelPickerLabelEpoch; },
+  set channelPickerLabelEpoch(value) { channelPickerLabelEpoch = value; },
+  get channelCatalogByAgent() { return channelCatalogByAgent; },
+  rememberChannelCatalog,
+  setChannelPickerLabel,
+  pinChannelPickerLabel,
+  clearChannelPickerLabelHold,
+  applyPrivateChannelCatalog,
+  refreshChannelPickerLabel,
+  hideChannelPopup,
+  renderChannelPopup,
+  showChannelPopup,
+  beginShellSessionView,
+  settleShellSessionView,
+  restoreShellSessionKey,
+  selectPrivateChannel,
+  hideAppMenu,
+  toggleAppMenu,
+  handleAppMenuAction,
+  get imgModal() { return imgModal; },
+  get imgModalImg() { return imgModalImg; },
+  get imgModalCloseBtn() { return imgModalCloseBtn; },
+  openImgModal,
+  closeImgModal,
+  buildMeetingTitlebarAvatarHtml,
+  applyMeetingTitlebar,
+  restoreMeetingTitlebar,
+  syncDetachedComposerSuppressed,
+  bindComposerHostDocument,
+  get COMPOSER_DETACH_KEY() { return COMPOSER_DETACH_KEY; },
+  get composerPopupWindow() { return composerPopupWindow; },
+  set composerPopupWindow(value) { composerPopupWindow = value; },
+  get composerAnchor() { return composerAnchor; },
+  set composerAnchor(value) { composerAnchor = value; },
+  get composerDetachBusy() { return composerDetachBusy; },
+  set composerDetachBusy(value) { composerDetachBusy = value; },
+  composerDetachPreferred,
+  setComposerDetachPreferred,
+  rememberComposerAnchor,
+  syncComposerDetachButton,
+  closeComposerMenus,
+  remountComposerMarkdown,
+  placeComposerBackHome,
+  dockComposer,
+  detachComposer,
+  mountDetachedComposer,
+  composerWindowAvatarHtml,
+  bindComposerTopResize,
+  syncComposerWindowAvatar,
+  toggleComposerWindow,
+  get composerDetachBtn() { return composerDetachBtn; },
+  normalizeMessageSoundId,
+  applyMessageSoundSettings,
+  syncMessageSoundSelectEnabled,
+  stopMessageSoundPreview,
+  playMessageSoundPreview,
+  maybePlayNewMessageSound,
+  formatConnectionStatusMessage,
+  syncSettingsTestStatusLayout,
+  applyTokenlessSettingsUi,
+  setSettingsStatus,
+  setSttSettingsStatus,
+  setSttRecordTestResult,
+  updateSttUninstallFooterVisibility,
+  selectedSttProvider,
+  refreshSttUi,
+  renderSttSettingsPanel,
+  installSttFromSettings,
+  uninstallSttFromSettings,
+  parseSendShortcut,
+  formatSendShortcut,
+  applySendShortcut,
+  sendShortcutFromEvent,
+  isComposerSendShortcut,
+  paintSendShortcutButton,
+  stopSendShortcutCapture,
+  onSendShortcutCaptureKey,
+  switchSettingsTab,
+  populateSettingsForm,
+  openSettingsModal,
+  clearSttSettingsSession,
+  closeSettingsModal,
+  saveSettingsFromForm,
+  testSettingsConnection,
+  getForwardSourceText,
+  buildForwardSnapshot,
+  utf8ByteLength,
+  getMessageSelectableText,
+  buildMessageCopyText,
+  copyTextToClipboard,
+  copyMessageAtIndex,
+  isMessageSelectable,
+  buildMergedForwardSnapshot,
+  buildExportEntryForMessage,
+  buildExportEntries,
+  countMultiSelectSelection,
+  hasMultiSelectSelection,
+  shouldUseMeetingMultiSelectBar,
+  setMultiSelectActionEnabled,
+  exportMessagesToWord,
+  exportMessageAtIndex,
+  updateMultiSelectBar,
+  setMultiSelectMode,
+  messageIndexFromRow,
+  updateMultiSelectRowUI,
+  toggleMultiSelectIndex,
+  enterMultiSelectMode,
+  exitMultiSelectMode,
+  renderMessageSelectCheckHtml,
+  formatForwardForAgent,
+  updateForwardPreviewEllipsis,
+  scheduleForwardPreviewEllipsisCheck,
+  updateForwardSendButton,
+  renderForwardAgentList,
+  closeForwardModal,
+  openForwardModalWithSnapshot,
+  openForwardModal,
+  openForwardModalForSelection,
+  exportSelectedMessages,
+  submitForward,
+  messageContextMenuJitterWindow,
+  noteMessageContextMenuOpened,
+  hideMessageContextMenuOnScroll,
+  hideMessageContextMenu,
+  hideComposerContextMenu,
+  showComposerContextMenu,
+  pasteIntoTextarea,
+  handleComposerContextAction,
+  bindComposerInputContextMenu,
+  showMessageContextMenu,
+  onContextMenuSurfaceClick,
+  readFileAsDataUrl,
+  pendingAttachmentCount,
+  formatFileSize,
+  addPendingImageDataUrl,
+  addPendingFileEntry,
+  isImageDropFile,
+  filesFromDataTransfer,
+  addDroppedFile,
+  addPendingImage,
+  renderPendingAttachments,
+  normalizeImageForUi,
+  normalizeImageListForUi,
+  isFileDrag,
+  ingestDroppedFiles,
+  bindFileDrop,
+  sttInputReady,
+  updateMicButtonState,
+  blobToBase64,
+  pickAudioMimeType,
+  formatRecordTimer,
+  formatComposerRecordTimer,
+  clearSttRecordTimer,
+  stopSttWaveform,
+  getSttWaveformSize,
+  startSttWaveform,
+  showSttRecordingOverlay,
+  hideSttRecordingOverlay,
+  updateSttRecordTimerDisplay,
+  stopSttMedia,
+  captureComposerSttInsertRange,
+  startSttRecording,
+  stopSttRecording,
+  cancelSttRecording,
+  showComposerSttPending,
+  showSettingsSttTestPending,
+  finalizeSttRecording,
+  insertTextAtInputCursor,
+  claimAttachItemActivate,
+};
+attachmentsUi = window.ComposerAttachments.create(stage25Host);
+forwardUi = window.ForwardUi.create(stage25Host);
+settingsUi = window.SettingsUi.create(stage25Host);
 let currentAgentId = 'main';
 /** 切换 Agent 时递增，配合 sessionKey 标记避免旧 stream IPC 写入新 Agent */
 let chatScopeEpoch = 0;
@@ -471,190 +1642,19 @@ let lastStreamRenderAt = 0;
 const STREAM_PAINT_MIN_MS = 80;
 
 // 把 File 转成 dataUrl（base64）
-function readFileAsDataUrl(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-}
 
-function pendingAttachmentCount() {
-  return pendingImages.length + pendingFiles.length;
-}
 
-function formatFileSize(bytes) {
-  if (bytes == null || Number.isNaN(Number(bytes))) return '';
-  const n = Number(bytes);
-  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1).replace(/\.0$/, '')} MB`;
-  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
-  return `${n} B`;
-}
 
 // 加一张待发图片 dataUrl（选图 / 截屏 / 黏贴 / 拖拽的统一入口）
-async function addPendingImageDataUrl(dataUrl) {
-  if (!dataUrl) return false;
-  if (pendingAttachmentCount() >= MAX_PENDING_ATTACHMENTS) {
-    console.warn(`[qizi] 最多 ${MAX_PENDING_ATTACHMENTS} 个附件，已忽略`);
-    return false;
-  }
-  if (pendingImages.length >= MAX_PENDING_IMAGES) {
-    console.warn(`[qizi] 最多 ${MAX_PENDING_IMAGES} 张图片，已忽略`);
-    return false;
-  }
-  try {
-    const displayUrl = await normalizeImageForUi(dataUrl);
-    pendingImages.push(displayUrl);
-    renderPendingAttachments();
-    return true;
-  } catch (err) {
-    console.error('[qizi] 读图失败', err);
-    return false;
-  }
-}
 
-function addPendingFileEntry(entry) {
-  if (!entry?.dataUrl) return false;
-  if (pendingAttachmentCount() >= MAX_PENDING_ATTACHMENTS) {
-    console.warn(`[qizi] 最多 ${MAX_PENDING_ATTACHMENTS} 个附件，已忽略`);
-    return false;
-  }
-  if (pendingFiles.length >= MAX_PENDING_FILES) {
-    console.warn(`[qizi] 最多 ${MAX_PENDING_FILES} 个文件，已忽略`);
-    return false;
-  }
-  pendingFiles.push({
-    dataUrl: entry.dataUrl,
-    name: entry.name || '未命名文件',
-    mimeType: entry.mimeType || 'application/octet-stream',
-    size: entry.size || 0,
-  });
-  renderPendingAttachments();
-  return true;
-}
 
 const MAX_DROPPED_FILE_BYTES = 20 * 1024 * 1024;
 
-function isImageDropFile(file) {
-  const mime = (file?.type || '').toLowerCase();
-  const name = file?.name || '';
-  return Boolean((mime && ALLOWED_IMAGE_MIMES.includes(mime)) || IMAGE_FILE_EXTENSIONS.test(name));
-}
 
-function filesFromDataTransfer(dataTransfer) {
-  const items = Array.from(dataTransfer?.items || []);
-  const files = [];
-  let directories = 0;
-  if (items.some((item) => item.kind === 'file')) {
-    for (const item of items) {
-      if (item.kind !== 'file') continue;
-      const entry = item.webkitGetAsEntry?.();
-      if (entry?.isDirectory) {
-        directories += 1;
-        continue;
-      }
-      const file = item.getAsFile();
-      if (file) files.push(file);
-    }
-    return { files, directories };
-  }
-  return { files: Array.from(dataTransfer?.files || []), directories };
-}
 
-async function addDroppedFile(file) {
-  if (!file) return 'skip';
-  if (isImageDropFile(file)) {
-    return (await addPendingImage(file)) ? 'image' : 'skip';
-  }
-  if (file.size > MAX_DROPPED_FILE_BYTES) return 'large';
-  try {
-    const dataUrl = await readFileAsDataUrl(file);
-    const ok = addPendingFileEntry({
-      dataUrl,
-      name: file.name || '未命名文件',
-      mimeType: file.type || 'application/octet-stream',
-      size: file.size || 0,
-    });
-    return ok ? 'file' : 'skip';
-  } catch (err) {
-    console.error('[qizi] 读文件失败', err);
-    return 'skip';
-  }
-}
 
 // 加一张待发图片 File
-async function addPendingImage(file) {
-  if (!file) return false;
-  const mime = (file.type || '').toLowerCase();
-  const name = file.name || '';
-  const mimeOk = mime && ALLOWED_IMAGE_MIMES.includes(mime);
-  const extOk = IMAGE_FILE_EXTENSIONS.test(name);
-  if (!mimeOk && !extOk) {
-    return false;
-  }
-  try {
-    const dataUrl = await readFileAsDataUrl(file);
-    return addPendingImageDataUrl(dataUrl);
-  } catch (err) {
-    console.error('[qizi] 读图失败', err);
-    return false;
-  }
-}
 
-function renderPendingAttachments() {
-  if (!composerPendingEl) return;
-  composerPendingEl.innerHTML = '';
-  if (pendingImages.length === 0 && pendingFiles.length === 0) {
-    composerPendingEl.hidden = true;
-    return;
-  }
-  composerPendingEl.hidden = false;
-  pendingImages.forEach((dataUrl, idx) => {
-    const thumb = document.createElement('div');
-    thumb.className = 'pending-thumb';
-    const img = document.createElement('img');
-    img.src = dataUrl;
-    img.alt = `待发图片 ${idx + 1}`;
-    const removeBtn = document.createElement('button');
-    removeBtn.className = 'pending-thumb-remove';
-    removeBtn.type = 'button';
-    removeBtn.textContent = '×';
-    removeBtn.title = '移除';
-    removeBtn.addEventListener('click', () => {
-      pendingImages.splice(idx, 1);
-      renderPendingAttachments();
-    });
-    thumb.appendChild(img);
-    thumb.appendChild(removeBtn);
-    composerPendingEl.appendChild(thumb);
-  });
-  pendingFiles.forEach((file, idx) => {
-    const chip = document.createElement('div');
-    chip.className = 'pending-file';
-    const nameEl = document.createElement('span');
-    nameEl.className = 'pending-file-name';
-    nameEl.textContent = file.name;
-    nameEl.title = file.name;
-    const sizeEl = document.createElement('span');
-    sizeEl.className = 'pending-file-size';
-    sizeEl.textContent = formatFileSize(file.size);
-    const removeBtn = document.createElement('button');
-    removeBtn.className = 'pending-file-remove';
-    removeBtn.type = 'button';
-    removeBtn.textContent = '×';
-    removeBtn.title = '移除';
-    removeBtn.addEventListener('click', () => {
-      pendingFiles.splice(idx, 1);
-      renderPendingAttachments();
-    });
-    chip.appendChild(removeBtn);
-    chip.appendChild(nameEl);
-    chip.appendChild(sizeEl);
-    composerPendingEl.appendChild(chip);
-  });
-  updateComposerSendBtn();
-}
 
 function escapeHtml(text) {
   return String(text)
@@ -876,22 +1876,7 @@ let syncHistoryChain = Promise.resolve();
 const SESSION_WATCH_MS = 800;
 const SESSION_SYNC_MIN_MS = 3000;
 
-async function normalizeImageForUi(dataUrl) {
-  if (!window.qizi.normalizeImage) return dataUrl;
-  const result = await window.qizi.normalizeImage(dataUrl);
-  if (!result?.ok) {
-    throw new Error(result?.error || '无法读取图片');
-  }
-  return result.dataUrl;
-}
 
-async function normalizeImageListForUi(urls) {
-  const normalized = [];
-  for (const url of urls) {
-    normalized.push(await normalizeImageForUi(url));
-  }
-  return normalized;
-}
 
 function renderMessageFilesHtml(files) {
   if (!Array.isArray(files) || files.length === 0) return '';
@@ -1239,6 +2224,54 @@ function removeStopTimeDuplicate(runId) {
   for (const index of indexes) messages.splice(index, 1);
 }
 
+function messageRowPlanEntry(msg, index) {
+  const stable = msg?.id
+    ? `id:${msg.id}`
+    : (msg?.serverId
+      ? `sid:${msg.serverId}`
+      : `i:${index}:${msg?.who || ''}:${msg?.sentAtMs || ''}:${msg?.runId || ''}`);
+  const content = [
+    msg?.who || '',
+    msg?.streaming ? 1 : 0,
+    msg?.queued ? 1 : 0,
+    msg?.selected ? 1 : 0,
+    String(msg?.text || '').length,
+    String(msg?.text || '').slice(-24),
+    msg?.stopReason || '',
+  ].join('|');
+  return { stable, content };
+}
+
+function planMessageRender(prev, next) {
+  if (!prev || prev.sessionKey !== next.sessionKey || prev.multi !== next.multi) return 'rebuild';
+  const a = prev.rows || [];
+  const b = next.rows || [];
+  if (!a.length || !b.length) return 'rebuild';
+  const same = (left, right) => left.stable === right.stable && left.content === right.content;
+  if (b.length === a.length && prev.rangeStart === next.rangeStart) {
+    for (let i = 0; i < a.length - 1; i += 1) {
+      if (!same(a[i], b[i])) return 'rebuild';
+    }
+    if (a[a.length - 1].stable !== b[b.length - 1].stable) return 'rebuild';
+    return a[a.length - 1].content === b[b.length - 1].content ? 'unchanged' : 'tail';
+  }
+  if (b.length === a.length + 1 && prev.rangeStart === next.rangeStart) {
+    for (let i = 0; i < a.length; i += 1) {
+      if (!same(a[i], b[i])) return 'rebuild';
+    }
+    return 'append';
+  }
+  if (b.length === a.length && next.rangeStart === prev.rangeStart + 1 && a.length > 1) {
+    for (let i = 1; i < a.length; i += 1) {
+      if (!same(a[i], b[i - 1])) return 'rebuild';
+    }
+    return 'slide';
+  }
+  return 'rebuild';
+}
+
+let renderedMessagePlan = null;
+
 function render(options = {}) {
   renderDraftCapsule();
   if (window.MeetingView?.isVisible?.()) return;
@@ -1249,9 +2282,10 @@ function render(options = {}) {
   const wasNearBottom = isMessageListNearBottom(messagesEl);
   const anchorIndex = Number(messagesEl.querySelector('.msg[data-msg-index]')?.dataset?.msgIndex);
   normalizeStreamingFlags();
-  renderEpoch += 1;
-  const epoch = renderEpoch;
   if (messages.length === 0) {
+    renderEpoch += 1;
+    renderedMessagePlan = null;
+    historyPaint = null;
     messagesEl.innerHTML = '<div class="msg-hint">还没有消息，发个试试 👋</div>';
     settleMessageListScroll(messagesEl, {
       prevScrollTop,
@@ -1264,10 +2298,10 @@ function render(options = {}) {
   for (let i = 0; i < messages.length; i += 1) {
     if (!isToolTimelineMessage(messages[i])) visible.push(i);
   }
-  suppressScrollPinUpdate += 1;
-  messagesEl.innerHTML = '';
-  suppressScrollPinUpdate -= 1;
   if (visible.length === 0) {
+    renderEpoch += 1;
+    renderedMessagePlan = null;
+    historyPaint = null;
     messagesEl.innerHTML = '<div class="msg-hint">还没有消息，发个试试 👋</div>';
     return;
   }
@@ -1282,6 +2316,49 @@ function render(options = {}) {
     rangeStart = at >= 0 ? at : Math.max(0, visible.length - tailCount);
   }
   const stayAtBottom = followTail || (options.preserveScroll === true && wasPinned && wasNearBottom);
+  const rows = visible.slice(rangeStart).map((index) => messageRowPlanEntry(messages[index], index));
+  const nextPlan = {
+    sessionKey: currentSessionKey,
+    multi: multiSelectMode === true,
+    rangeStart,
+    rows,
+  };
+  const reuseMode = planMessageRender(renderedMessagePlan, nextPlan);
+  const domRows = messagesEl.querySelectorAll(':scope > .msg').length;
+  const canReuse = reuseMode !== 'rebuild'
+    && renderedMessagePlan
+    && domRows === renderedMessagePlan.rows.length;
+  if (canReuse) {
+    if (reuseMode === 'slide') {
+      const first = messagesEl.querySelector(':scope > .msg');
+      if (first) first.remove();
+    }
+    if (reuseMode === 'tail' || reuseMode === 'slide') {
+      const last = messagesEl.querySelector(':scope > .msg:last-child');
+      if (reuseMode === 'tail' && last) last.remove();
+    }
+    if (reuseMode === 'append' || reuseMode === 'tail' || reuseMode === 'slide') {
+      const index = visible[visible.length - 1];
+      try {
+        messagesEl.appendChild(buildMessageRow(index));
+      } catch (e) {
+        console.error('render error:', e);
+      }
+    }
+    renderedMessagePlan = nextPlan;
+    if (historyPaint && reuseMode === 'slide' && historyPaint.cursor === rangeStart - 1) {
+      historyPaint.cursor = rangeStart;
+    }
+    settleMessageListScroll(messagesEl, {
+      prevScrollTop,
+      preserveScroll: !stayAtBottom,
+      scrollToBottom: stayAtBottom,
+    });
+    if (reuseMode !== 'unchanged') requestAnimationFrame(() => upgradeDeferredMarkdown(renderEpoch));
+    return;
+  }
+  renderEpoch += 1;
+  const epoch = renderEpoch;
   const paintIndexes = (indexes) => {
     const frag = document.createDocumentFragment();
     for (const index of indexes) {
@@ -1293,6 +2370,10 @@ function render(options = {}) {
     }
     return frag;
   };
+  suppressScrollPinUpdate += 1;
+  messagesEl.innerHTML = '';
+  suppressScrollPinUpdate -= 1;
+  renderedMessagePlan = nextPlan;
   messagesEl.appendChild(paintIndexes(visible.slice(rangeStart)));
   settleMessageListScroll(messagesEl, {
     prevScrollTop,
@@ -1822,640 +2903,41 @@ function setPendingQuoteFromMessage(msg) {
   return true;
 }
 
-function getForwardSourceText(msg) {
-  if (!msg) return '';
-  if (msg.who === 'me') {
-    const parts = [];
-    const forwardRef = resolveMessageForwardRef(msg);
-    if (forwardRef?.text) {
-      parts.push(String(forwardRef.text).trim());
-    } else if (msg.quote?.text) {
-      parts.push(`[引用 ${msg.quote.authorLabel || '未知'}]\n${msg.quote.text}`);
-    }
-    const reply = getUserMessageDisplayText(msg);
-    if (reply && reply !== String(forwardRef?.text || '').trim()) parts.push(reply);
-    const combined = parts.join('\n\n').trim();
-    if (combined) return combined;
-  }
-  return extractQuoteTextFromMessage(msg);
-}
 
-function buildForwardSnapshot(msg) {
-  if (!msg) {
-    return { who: 'them', authorLabel: '未知', text: '', time: '' };
-  }
-  if (msg.preparedForward === true || msg.isMergedForward) {
-    return {
-      who: msg.who || 'them',
-      authorLabel: msg.authorLabel || '已选消息',
-      text: String(msg.text || '').trim(),
-      time: msg.time || '',
-      sentAtMs: msg.sentAtMs,
-      sentTime: msg.sentTime,
-    };
-  }
-  return {
-    who: msg.who,
-    authorLabel: getMessageAuthorLabel(msg),
-    text: getForwardSourceText(msg),
-    time: resolveMessageOriginalSentTime(msg),
-    sentAtMs: msg.sentAtMs,
-    sentTime: msg.sentTime,
-  };
-}
 
-function utf8ByteLength(text) {
-  try {
-    return new TextEncoder().encode(String(text || '')).length;
-  } catch {
-    return String(text || '').length;
-  }
-}
 
-function getMessageSelectableText(msg) {
-  if (!msg) return '';
-  if (contextMenuSource === 'meeting') {
-    return String(msg.text || '').trim();
-  }
-  const parts = [];
-  const forwardRef = resolveMessageForwardRef(msg);
-  if (forwardRef?.text) {
-    parts.push(`[转发 ${forwardRef.authorLabel || '未知'}]\n${forwardRef.text}`);
-  } else if (msg.quote?.text) {
-    parts.push(`[引用 ${msg.quote.authorLabel || '未知'}]\n${msg.quote.text}`);
-  }
-  const body = msg.who === 'me' ? getUserMessageDisplayText(msg) : extractQuoteTextFromMessage(msg);
-  if (body) parts.push(body);
-  return parts.join('\n\n').trim();
-}
 
-function buildMessageCopyText(msg) {
-  if (!msg || msg.streaming) return '';
-  const parts = [];
-  const text = getMessageSelectableText(msg);
-  if (text) parts.push(text);
-  const images = Array.isArray(msg.images) ? msg.images : [];
-  if (images.length > 0) {
-    parts.push(images.length === 1 ? '[图片]' : `[图片 x${images.length}]`);
-  }
-  const files = Array.isArray(msg.files) ? msg.files : [];
-  if (files.length > 0) {
-    const names = files.map((f) => f.name || '未命名文件').join('、');
-    parts.push(`[附件] ${names}`);
-  }
-  return parts.join('\n\n').trim();
-}
 
-async function copyTextToClipboard(text) {
-  const value = String(text ?? '');
-  if (!value) return false;
-  try {
-    await navigator.clipboard.writeText(value);
-    return true;
-  } catch {
-    try {
-      const ta = document.createElement('textarea');
-      ta.value = value;
-      ta.setAttribute('readonly', '');
-      ta.style.position = 'fixed';
-      ta.style.left = '-9999px';
-      document.body.appendChild(ta);
-      ta.select();
-      const ok = document.execCommand('copy');
-      document.body.removeChild(ta);
-      return ok;
-    } catch {
-      return false;
-    }
-  }
-}
 
-async function copyMessageAtIndex(index) {
-  const msg = getActiveMessages()[index];
-  const text = buildMessageCopyText(msg);
-  if (!text) {
-    setStatus('该消息没有可复制的内容', 'error');
-    hideMessageContextMenu();
-    return;
-  }
-  hideMessageContextMenu();
-  const ok = await copyTextToClipboard(text);
-  setStatus(ok ? '已复制' : '复制失败', ok ? 'ok' : 'error');
-}
 
-function isMessageSelectable(msg) {
-  if (!msg || msg.streaming) return false;
-  return Boolean(getMessageSelectableText(msg));
-}
 
-function buildMergedForwardSnapshot(indices) {
-  const sorted = [...indices].sort((a, b) => a - b);
-  const list = getActiveMessages();
-  const blocks = [];
-  let earliestTime = '';
-  let earliestSentAtMs;
-  for (const idx of sorted) {
-    const msg = list[idx];
-    if (!isMessageSelectable(msg)) continue;
-    const text = getMessageSelectableText(msg);
-    const author = getMessageAuthorLabel(msg);
-    const clock = messageClockLabel(msg);
-    const stamp = clock ? ` · ${clock}` : '';
-    blocks.push(`【${author}${stamp}】\n${text}`);
-    const originalTime = resolveMessageOriginalSentTime(msg);
-    if (!earliestTime && originalTime) earliestTime = originalTime;
-    if (earliestSentAtMs == null && msg.sentAtMs) earliestSentAtMs = msg.sentAtMs;
-  }
-  return {
-    isMergedForward: true,
-    who: 'them',
-    authorLabel: `已选 ${sorted.length} 条消息`,
-    text: blocks.join('\n\n'),
-    time: earliestTime,
-    sentAtMs: earliestSentAtMs,
-  };
-}
 
-function buildExportEntryForMessage(msg) {
-  const forwardRef = resolveMessageForwardRef(msg);
-  const entry = {
-    author: getMessageAuthorLabel(msg),
-    time: messageClockLabel(msg),
-    text: contextMenuSource === 'meeting'
-      ? String(msg.text || '').trim()
-      : (msg.who === 'me'
-        ? getUserMessageDisplayText(msg)
-        : String(msg.text || '')),
-  };
-  entry.text = entry.text.replace(/\n?[A-Za-z0-9+/=\s]{800,}\n?/g, '\n').trim();
-  if (forwardRef?.text) {
-    entry.forward = {
-      authorLabel: forwardRef.authorLabel || '未知',
-      text: forwardRef.text,
-    };
-  } else if (msg.quote?.text) {
-    entry.quote = {
-      authorLabel: msg.quote.authorLabel || '未知',
-      text: msg.quote.text,
-    };
-  }
-  return entry;
-}
 
-function buildExportEntries(indices) {
-  const sorted = [...indices].sort((a, b) => a - b);
-  const list = getActiveMessages();
-  return sorted
-    .map((idx) => buildExportEntryForMessage(list[idx]))
-    .filter((entry) => entry.text || entry.quote?.text || entry.forward?.text);
-}
 
-function countMultiSelectSelection() {
-  if (!multiSelectMode || multiSelectedIndices.size === 0) return 0;
-  const list = getActiveMessages();
-  let count = 0;
-  for (const index of multiSelectedIndices) {
-    if (index >= 0 && index < list.length && isMessageSelectable(list[index])) count += 1;
-  }
-  return count;
-}
 
-function hasMultiSelectSelection() {
-  return countMultiSelectSelection() > 0;
-}
 
-function shouldUseMeetingMultiSelectBar() {
-  return multiSelectMode && (contextMenuSource === 'meeting' || window.MeetingView?.isVisible?.());
-}
 
-function setMultiSelectActionEnabled(enabled) {
-  for (const btn of [
-    multiselectExportBtn,
-    multiselectSendBtn,
-    meetingMultiselectExportBtn,
-    meetingMultiselectSendBtn,
-  ]) {
-    if (!btn) continue;
-    btn.disabled = !enabled;
-    btn.setAttribute('aria-disabled', enabled ? 'false' : 'true');
-  }
-}
 
-async function exportMessagesToWord(entries, { exitMultiSelectOnSuccess = false } = {}) {
-  if (!Array.isArray(entries) || entries.length === 0) {
-    setStatus('没有可保存的文字', 'error');
-    return;
-  }
-  if (!window.qizi?.exportMessagesWord) {
-    setStatus('保存功能不可用', 'error');
-    return;
-  }
-  setStatus('正在保存…', 'pending');
-  try {
-    const result = await window.qizi.exportMessagesWord(entries);
-    if (result?.cancelled) {
-      setStatus('', '');
-      return;
-    }
-    if (!result?.ok) {
-      setStatus(result?.error || '保存失败', 'error');
-      return;
-    }
-    setStatus('已保存', 'ok');
-    if (exitMultiSelectOnSuccess) exitMultiSelectMode();
-  } catch (err) {
-    setStatus(err.message || '保存失败', 'error');
-  }
-}
 
-async function exportMessageAtIndex(index) {
-  const msg = getActiveMessages()[index];
-  if (!isMessageSelectable(msg)) {
-    setStatus('该消息没有可保存的文字', 'error');
-    return;
-  }
-  hideMessageContextMenu();
-  await exportMessagesToWord([buildExportEntryForMessage(msg)]);
-}
 
-function updateMultiSelectBar() {
-  const count = countMultiSelectSelection();
-  if (multiSelectedIndices.size > count) {
-    const list = getActiveMessages();
-    multiSelectedIndices = new Set(
-      [...multiSelectedIndices].filter(
-        (index) => index >= 0 && index < list.length && isMessageSelectable(list[index]),
-      ),
-    );
-  }
-  const effectiveCount = countMultiSelectSelection();
-  const hintText = effectiveCount > 0 ? `已选 ${effectiveCount} 条` : '请选择消息';
-  if (multiselectHintEl) multiselectHintEl.textContent = hintText;
-  if (meetingMultiselectHintEl) meetingMultiselectHintEl.textContent = hintText;
-  setMultiSelectActionEnabled(effectiveCount > 0);
-}
 
-function setMultiSelectMode(enabled) {
-  multiSelectMode = enabled;
-  if (!enabled) multiSelectedIndices = new Set();
-  const meetingMessagesEl = getMeetingMessagesEl();
-  const meetingMultiSelectUi = shouldUseMeetingMultiSelectBar();
-  if (meetingMessagesEl) {
-    meetingMessagesEl.classList.toggle('is-multiselect', enabled && meetingMultiSelectUi);
-  }
-  if (messagesEl) {
-    messagesEl.classList.toggle('is-multiselect', enabled && !meetingMultiSelectUi);
-  }
-  if (composerBodyEl) composerBodyEl.hidden = enabled && !meetingMultiSelectUi;
-  if (composerMultiselectEl) composerMultiselectEl.hidden = !enabled || meetingMultiSelectUi;
-  if (meetingToolbarActionsEl) meetingToolbarActionsEl.hidden = meetingMultiSelectUi;
-  if (meetingToolbarMultiselectEl) meetingToolbarMultiselectEl.hidden = !meetingMultiSelectUi;
-  if (window.MeetingView?.setHistoryPickerEnabled) {
-    window.MeetingView.setHistoryPickerEnabled(!meetingMultiSelectUi);
-  }
-  hideMessageContextMenu();
-  updateMultiSelectBar();
-  renderActiveMessageView({ preserveScroll: true });
-}
 
-function messageIndexFromRow(row) {
-  const index = Number(row?.dataset?.msgIndex);
-  return Number.isInteger(index) && index >= 0 ? index : -1;
-}
 
-function updateMultiSelectRowUI(index) {
-  const container = contextMenuSource === 'meeting' || (multiSelectMode && window.MeetingView?.isVisible?.())
-    ? getMeetingMessagesEl()
-    : messagesEl;
-  if (!container) return;
-  const row = container.querySelector(`.msg[data-msg-index="${index}"]`);
-  if (!row) {
-    renderActiveMessageView({ preserveScroll: true });
-    return;
-  }
-  const msg = getActiveMessages()[index];
-  if (!isMessageSelectable(msg)) return;
-  const selected = multiSelectedIndices.has(index);
-  const check = row.querySelector('.msg-select-check');
-  if (!check) {
-    renderActiveMessageView({ preserveScroll: true });
-    return;
-  }
-  check.hidden = false;
-  check.classList.toggle('selected', selected);
-  check.setAttribute('aria-label', selected ? '取消选择' : '选择消息');
-  check.setAttribute('aria-pressed', selected ? 'true' : 'false');
-}
 
-function toggleMultiSelectIndex(index) {
-  if (!multiSelectMode) return;
-  const list = getActiveMessages();
-  if (index < 0 || index >= list.length) return;
-  const msg = list[index];
-  if (!isMessageSelectable(msg)) return;
-  if (multiSelectedIndices.has(index)) {
-    multiSelectedIndices.delete(index);
-  } else {
-    multiSelectedIndices.add(index);
-  }
-  updateMultiSelectBar();
-  updateMultiSelectRowUI(index);
-}
 
-function enterMultiSelectMode(initialIndex = -1) {
-  multiSelectedIndices = new Set();
-  const list = getActiveMessages();
-  if (initialIndex >= 0 && isMessageSelectable(list[initialIndex])) {
-    multiSelectedIndices.add(initialIndex);
-  }
-  setMultiSelectMode(true);
-}
 
-function exitMultiSelectMode() {
-  setMultiSelectMode(false);
-}
 
-function renderMessageSelectCheckHtml(index) {
-  if (!multiSelectMode) return '';
-  const msg = getActiveMessages()[index];
-  if (!isMessageSelectable(msg)) {
-    return '<button type="button" class="msg-select-check" hidden aria-hidden="true" tabindex="-1"></button>';
-  }
-  const selected = multiSelectedIndices.has(index);
-  return `<button type="button" class="msg-select-check${selected ? ' selected' : ''}" data-msg-index="${index}" aria-label="${selected ? '取消选择' : '选择消息'}" aria-pressed="${selected ? 'true' : 'false'}">✓</button>`;
-}
 
-function formatForwardForAgent(forward, userText) {
-  const forwardedBody = String(forward?.text || '').trim();
-  const replyTo = buildClientReplyToMeta(forward);
-  const meta = {
-    label: replyTo.label,
-    role: replyTo.role,
-    kind: 'forwarded-message',
-    replyTo,
-  };
-  const parts = [
-    'Sender (untrusted metadata):',
-    '```json',
-    JSON.stringify(meta),
-    '```',
-    '',
-    '【转发开始】',
-    forwardedBody,
-    '【转发结束】',
-  ];
-  const tail = String(userText || '').trim();
-  if (tail) {
-    parts.push('', '【留言】', tail);
-  }
-  return parts.join('\n');
-}
 
-function updateForwardPreviewEllipsis() {
-  if (!forwardPreviewScrollEl || !forwardPreviewEllipsisEl) return;
-  const overflow = forwardPreviewScrollEl.scrollHeight > forwardPreviewScrollEl.clientHeight + 1;
-  forwardPreviewEllipsisEl.hidden = !overflow;
-}
 
-function scheduleForwardPreviewEllipsisCheck() {
-  requestAnimationFrame(() => {
-    updateForwardPreviewEllipsis();
-    requestAnimationFrame(updateForwardPreviewEllipsis);
-  });
-}
 
-function updateForwardSendButton() {
-  if (!forwardSendBtn) return;
-  forwardSendBtn.disabled = forwardSelectedAgentIds.size === 0;
-}
 
-function renderForwardAgentList(agents) {
-  if (!forwardAgentsListEl) return;
-  if (!agents.length) {
-    forwardAgentsListEl.innerHTML = '<div class="forward-agents-empty">暂无可用 Agent</div>';
-    return;
-  }
-  forwardAgentsListEl.innerHTML = '';
-  const seenAgentIds = new Set();
-  for (const agent of agents) {
-    if (!agent?.id || seenAgentIds.has(agent.id)) continue;
-    seenAgentIds.add(agent.id);
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'forward-agent-item' + (forwardSelectedAgentIds.has(agent.id) ? ' selected' : '');
-    btn.dataset.agentId = agent.id;
 
-    const check = document.createElement('span');
-    check.className = 'forward-agent-check';
-    check.textContent = '✓';
-    check.setAttribute('aria-hidden', 'true');
 
-    const avatarWrap = document.createElement('span');
-    avatarWrap.innerHTML = buildAgentAvatarInner(agent, 'menu');
 
-    const body = document.createElement('span');
-    body.className = 'forward-agent-body';
 
-    const nameRow = document.createElement('span');
-    nameRow.className = 'forward-agent-name';
-    nameRow.textContent = formatAgentLabel(agent);
 
-    const meta = document.createElement('span');
-    meta.className = 'forward-agent-meta';
-    meta.textContent = formatAgentCurrentModel(agent);
 
-    body.appendChild(nameRow);
-    body.appendChild(meta);
-    btn.appendChild(check);
-    btn.appendChild(avatarWrap.firstElementChild || avatarWrap);
-    btn.appendChild(body);
-    btn.addEventListener('click', () => {
-      if (forwardSelectedAgentIds.has(agent.id)) {
-        forwardSelectedAgentIds.delete(agent.id);
-      } else {
-        forwardSelectedAgentIds.add(agent.id);
-      }
-      btn.classList.toggle('selected', forwardSelectedAgentIds.has(agent.id));
-      updateForwardSendButton();
-    });
-    forwardAgentsListEl.appendChild(btn);
-  }
-}
-
-function closeForwardModal() {
-  if (!forwardModal) return;
-  forwardModal.hidden = true;
-  forwardTargetMessage = null;
-  forwardBatchMode = false;
-  forwardSelectedAgentIds = new Set();
-  if (forwardInputEl) forwardInputEl.value = '';
-  if (forwardPreviewTextEl) forwardPreviewTextEl.textContent = '';
-  if (forwardPreviewMetaEl) forwardPreviewMetaEl.textContent = '';
-  if (forwardPreviewEllipsisEl) forwardPreviewEllipsisEl.hidden = true;
-  updateForwardSendButton();
-}
-
-async function openForwardModalWithSnapshot(snapshot, previewLabel, options = {}) {
-  if (!forwardModal) return;
-  const text = String(snapshot?.text || '').trim();
-  if (!text) {
-    setStatus('没有可转发的文字', 'error');
-    return;
-  }
-
-  const bytes = utf8ByteLength(text);
-  if (bytes > BATCH_FORWARD_HARD_MAX_BYTES) {
-    setStatus(`合并内容约 ${Math.round(bytes / 1024)}KB，超过 2MB 上限`, 'error');
-    return;
-  }
-  if (bytes > BATCH_FORWARD_SOFT_WARN_BYTES) {
-    setStatus(`合并内容约 ${Math.round(bytes / 1024)}KB，可能接近 Gateway 上下文上限`, 'pending');
-  }
-
-  hideAgentPopup();
-  hideModelPopup();
-  hideMessageContextMenu();
-
-  forwardTargetMessage = snapshot;
-  forwardBatchMode = options.isBatch === true;
-  forwardSelectedAgentIds = new Set();
-  if (forwardInputEl) forwardInputEl.value = '';
-  if (forwardPreviewMetaEl) {
-    forwardPreviewMetaEl.textContent = previewLabel || `${snapshot.authorLabel || '未知'} · 转发内容`;
-  }
-  if (forwardPreviewTextEl) forwardPreviewTextEl.textContent = text;
-  updateForwardSendButton();
-  forwardModal.hidden = false;
-  scheduleForwardPreviewEllipsisCheck();
-
-  if (forwardAgentsListEl) {
-    const cachedAgents = getAgentCatalogList();
-    if (cachedAgents.length) {
-      renderForwardAgentList(cachedAgents);
-    } else {
-      forwardAgentsListEl.innerHTML = '<div class="forward-agents-loading">加载 Agent…</div>';
-    }
-  }
-
-  if (!connected) {
-    await checkConnection();
-  }
-
-  try {
-    const result = await window.qizi.listAgents();
-    if (!result?.ok) {
-      if (forwardAgentsListEl && !getAgentCatalogList().length) {
-        forwardAgentsListEl.innerHTML = `<div class="forward-agents-error">${escapeHtml(result?.error || '加载失败')}</div>`;
-      }
-      return;
-    }
-    const agents = Array.isArray(result.agents) ? result.agents : [];
-    rememberShellMainKey(result);
-    applyAgentCatalog(agents);
-    renderForwardAgentList(agents);
-    scheduleForwardPreviewEllipsisCheck();
-    forwardInputEl?.focus();
-  } catch (err) {
-    if (forwardAgentsListEl) {
-      forwardAgentsListEl.innerHTML = `<div class="forward-agents-error">${escapeHtml(err.message || '加载失败')}</div>`;
-    }
-  }
-}
-
-async function openForwardModal(msg) {
-  const snapshot = buildForwardSnapshot(msg);
-  if (!snapshot.text) {
-    setStatus('该消息没有可转发的文字', 'error');
-    return;
-  }
-  await openForwardModalWithSnapshot(
-    snapshot,
-    `${getMessageAuthorLabel(msg)} · 转发内容`,
-    { isBatch: false },
-  );
-}
-
-async function openForwardModalForSelection() {
-  if (!hasMultiSelectSelection()) {
-    setStatus('请先选择消息', 'error');
-    return;
-  }
-  const snapshot = buildMergedForwardSnapshot(multiSelectedIndices);
-  if (!snapshot.text?.trim()) {
-    setStatus('所选消息没有可转发的文字', 'error');
-    return;
-  }
-  await openForwardModalWithSnapshot(
-    snapshot,
-    `已选 ${multiSelectedIndices.size} 条消息 · 转发预览`,
-    { isBatch: true },
-  );
-}
-
-async function exportSelectedMessages() {
-  if (!hasMultiSelectSelection()) {
-    setStatus('请先选择消息', 'error');
-    return;
-  }
-  const entries = buildExportEntries(multiSelectedIndices);
-  if (entries.length === 0) {
-    setStatus('没有可保存的文字', 'error');
-    return;
-  }
-  await exportMessagesToWord(entries, { exitMultiSelectOnSuccess: true });
-}
-
-async function submitForward() {
-  if (forwardSubmitInFlight) return;
-  if (!forwardTargetMessage || forwardSelectedAgentIds.size === 0) return;
-  const comment = forwardInputEl?.value || '';
-  const outbound = formatForwardForAgent(buildForwardSnapshot(forwardTargetMessage), comment);
-  if (!outbound.trim()) {
-    setStatus('转发内容为空', 'error');
-    return;
-  }
-
-  forwardSubmitInFlight = true;
-  if (forwardSendBtn) forwardSendBtn.disabled = true;
-  setStatus('正在转发…', 'pending');
-  try {
-    const result = await window.qizi.forwardMessage({
-      agentIds: [...forwardSelectedAgentIds],
-      message: outbound,
-    });
-    if (!result?.ok) {
-      setStatus(result?.error || '转发失败', 'error');
-      updateForwardSendButton();
-      return;
-    }
-    const failed = Array.isArray(result.results)
-      ? result.results.filter((entry) => !entry.ok)
-      : [];
-    const sent = Array.isArray(result.results)
-      ? result.results.filter((entry) => entry.ok && !entry.deduped)
-      : [];
-    const deduped = Array.isArray(result.results)
-      ? result.results.filter((entry) => entry.deduped)
-      : [];
-    if (failed.length > 0) {
-      setStatus(`部分转发失败（${failed.length}）`, 'error');
-    } else if (sent.length === 0 && deduped.length > 0) {
-      setStatus('已转发（重复请求已忽略）', 'ok');
-    } else if (deduped.length > 0) {
-      setStatus(`已转发 ${sent.length} 个，${deduped.length} 个重复已跳过`, 'ok');
-    } else {
-      setStatus('已转发', 'ok');
-    }
-    const wasBatchForward = forwardBatchMode;
-    closeForwardModal();
-    if (wasBatchForward) exitMultiSelectMode();
-  } catch (err) {
-    setStatus(err.message || '转发失败', 'error');
-    updateForwardSendButton();
-  } finally {
-    forwardSubmitInFlight = false;
-  }
-}
 
 async function openMeetingSetupForDraft(draft) {
   const text = String(draft || '').trim();
@@ -2808,145 +3290,15 @@ async function applyHistoryMessageAction(payload) {
 let messageContextMenuOpenedAt = 0;
 let messageContextMenuScrollAnchor = null;
 
-function messageContextMenuJitterWindow() {
-  return Boolean(msgContextMenuEl && !msgContextMenuEl.hidden)
-    && performance.now() - messageContextMenuOpenedAt < 420;
-}
 
-function noteMessageContextMenuOpened() {
-  messageContextMenuOpenedAt = performance.now();
-  const list = activeMessageList();
-  messageContextMenuScrollAnchor = list ? list.scrollTop : null;
-}
 
-function hideMessageContextMenuOnScroll(scrollEl) {
-  if (!msgContextMenuEl || msgContextMenuEl.hidden) return;
-  const anchor = messageContextMenuScrollAnchor;
-  const delta = scrollEl && anchor != null ? Math.abs(scrollEl.scrollTop - anchor) : 0;
-  if (messageContextMenuJitterWindow() && delta < 32) {
-    if (scrollEl && delta > 0.5) {
-      suppressScrollPinUpdate += 1;
-      scrollEl.scrollTop = anchor;
-      scrollEl.dataset.pinScrollTop = String(anchor);
-      suppressScrollPinUpdate -= 1;
-    }
-    return;
-  }
-  hideMessageContextMenu();
-}
 
-function hideMessageContextMenu() {
-  if (!msgContextMenuEl) return;
-  msgContextMenuEl.hidden = true;
-  contextMenuTargetIndex = -1;
-  messageContextMenuScrollAnchor = null;
-}
 
-function hideComposerContextMenu() {
-  if (!composerContextMenuEl) return;
-  composerContextMenuEl.hidden = true;
-  composerContextMenuTarget = null;
-}
 
-function showComposerContextMenu(x, y, target) {
-  if (!composerContextMenuEl || !target) return;
-  hideMessageContextMenu();
-  composerContextMenuTarget = target;
-  const value = target.value || '';
-  const start = target.selectionStart ?? value.length;
-  const end = target.selectionEnd ?? start;
-  const hasSelection = start !== end;
-  const disabled = Boolean(target.disabled);
-  const cutBtn = composerContextMenuEl.querySelector('[data-action="cut"]');
-  const copyBtn = composerContextMenuEl.querySelector('[data-action="copy"]');
-  const pasteBtn = composerContextMenuEl.querySelector('[data-action="paste"]');
-  const selectAllBtn = composerContextMenuEl.querySelector('[data-action="select-all"]');
-  if (cutBtn) cutBtn.disabled = disabled || !hasSelection;
-  if (copyBtn) copyBtn.disabled = disabled || !hasSelection;
-  if (pasteBtn) pasteBtn.disabled = disabled;
-  if (selectAllBtn) selectAllBtn.disabled = disabled || !value.length;
-  composerContextMenuEl.hidden = false;
-  const menuRect = composerContextMenuEl.getBoundingClientRect();
-  const view = viewFor(composerContextMenuEl);
-  const maxX = view.innerWidth - menuRect.width - 8;
-  const maxY = view.innerHeight - menuRect.height - 8;
-  composerContextMenuEl.style.left = `${Math.max(8, Math.min(x, maxX))}px`;
-  composerContextMenuEl.style.top = `${Math.max(8, Math.min(y, maxY))}px`;
-}
 
-async function pasteIntoTextarea(target) {
-  if (!target || target.disabled) return;
-  target.focus();
-  let text = '';
-  try {
-    text = await navigator.clipboard.readText();
-  } catch {
-    target.ownerDocument.execCommand('paste');
-    target.dispatchEvent(new Event('input', { bubbles: true }));
-    return;
-  }
-  if (!text) return;
-  const value = target.value || '';
-  const start = target.selectionStart ?? value.length;
-  const end = target.selectionEnd ?? start;
-  const before = value.slice(0, start);
-  const after = value.slice(end);
-  target.value = before + text + after;
-  const pos = start + text.length;
-  target.setSelectionRange(pos, pos);
-  target.dispatchEvent(new Event('input', { bubbles: true }));
-}
 
-function handleComposerContextAction(action) {
-  const target = composerContextMenuTarget;
-  hideComposerContextMenu();
-  if (!target || target.disabled) return;
-  target.focus();
-  if (action === 'select-all') {
-    target.select();
-    return;
-  }
-  if (action === 'cut') {
-    if (target.ownerDocument.execCommand('cut')) {
-      target.dispatchEvent(new Event('input', { bubbles: true }));
-    }
-    return;
-  }
-  if (action === 'copy') {
-    target.ownerDocument.execCommand('copy');
-    return;
-  }
-  if (action === 'paste') {
-    void pasteIntoTextarea(target);
-  }
-}
 
-function bindComposerInputContextMenu(textarea) {
-  if (!textarea) return;
-  textarea.addEventListener('contextmenu', (e) => {
-    e.preventDefault();
-    showComposerContextMenu(e.clientX, e.clientY, textarea);
-  });
-}
 
-function showMessageContextMenu(x, y, msgIndex, source = 'chat') {
-  if (!msgContextMenuEl) return;
-  hideComposerContextMenu();
-  contextMenuSource = source;
-  contextMenuTargetIndex = msgIndex;
-  msgContextMenuEl.querySelectorAll('[data-chat-only="1"]').forEach((el) => {
-    el.hidden = source !== 'chat';
-  });
-  const editBtn = msgContextMenuEl.querySelector('[data-action="copy-edit"]');
-  if (editBtn) editBtn.disabled = !getMessageSelectableText(getActiveMessages()[msgIndex]);
-  msgContextMenuEl.hidden = false;
-  noteMessageContextMenuOpened();
-  const menuRect = msgContextMenuEl.getBoundingClientRect();
-  const maxX = window.innerWidth - menuRect.width - 8;
-  const maxY = window.innerHeight - menuRect.height - 8;
-  msgContextMenuEl.style.left = `${Math.max(8, Math.min(x, maxX))}px`;
-  msgContextMenuEl.style.top = `${Math.max(8, Math.min(y, maxY))}px`;
-}
 
 function renderMessageBubbleContent(m, msgIndex = -1, options = {}) {
   const extraImages = Array.isArray(m.images) ? m.images : [];
@@ -3390,68 +3742,16 @@ function backfillMessageSentAtMs(msg) {
   return msg;
 }
 
-function readRawStoredMessagesForSession(sessionKey) {
-  if (!ENABLE_LOCAL_MESSAGE_SAVE) return [];
+function rememberLiveSessionSnapshot(sessionKey, list) {
   const key = String(sessionKey || '').trim();
-  if (messageArchiveCache.has(key)) return messageArchiveCache.get(key).slice();
-  try {
-    const storageKey = messagesStorageKey(sessionKey);
-    let raw = localStorage.getItem(storageKey);
-    if (!raw && sessionKey === DEFAULT_SESSION_KEY) {
-      raw = localStorage.getItem(LEGACY_STORAGE_KEY);
-    }
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.map((m) => normalizeUserMessageRecord({ ...m, streaming: false }));
-  } catch {
-    return [];
+  if (!key) return;
+  if (liveSessionSnapshots.has(key)) liveSessionSnapshots.delete(key);
+  liveSessionSnapshots.set(key, list);
+  while (liveSessionSnapshots.size > LIVE_SESSION_SNAPSHOT_MAX) {
+    const oldest = liveSessionSnapshots.keys().next().value;
+    if (!oldest || oldest === key) break;
+    liveSessionSnapshots.delete(oldest);
   }
-}
-
-function userMessageHasVisibleBody(msg) {
-  if (!msg || msg.who !== 'me') return false;
-  if (String(msg.text || '').trim()) return true;
-  if (String(msg.quote?.text || '').trim()) return true;
-  if (String(msg.forward?.text || '').trim()) return true;
-  if (Array.isArray(msg.images) && msg.images.length > 0) return true;
-  if (Array.isArray(msg.files) && msg.files.length > 0) return true;
-  return false;
-}
-
-function archiveRecordFromMessage(msg) {
-  if (!msg || msg.kind === 'tool') return null;
-  if (msg.who !== 'me' && (msg.streaming || msg.queued) && isStreamingPlaceholderText(msg.text)) return null;
-  const originalText = String(msg.text || '');
-  const m = backfillMessageSentAtMs(normalizeUserMessageRecord({ ...msg, streaming: false, queued: false }));
-  if (m.who === 'them' && isStreamingPlaceholderText(m.text)) return null;
-  if (m.who === 'me' && !userMessageHasVisibleBody(m)) {
-    if (!originalText.trim()) return null;
-    m.text = originalText;
-  }
-  return {
-    who: m.who,
-    text: m.text,
-    quote: m.quote || undefined,
-    forward: m.forward || undefined,
-    sentTime: m.sentTime || undefined,
-    sentAtMs: m.sentAtMs ?? undefined,
-    serverId: m.serverId || undefined,
-    pendingSend: m.pendingSend === true ? true : undefined,
-    images: Array.isArray(m.images) && m.images.length > 0 ? m.images : undefined,
-    files: Array.isArray(m.files) && m.files.length > 0
-      ? m.files.map(({ name, mimeType, size, dataUrl }) => ({
-        name,
-        mimeType,
-        size,
-        ...(dataUrl ? { dataUrl } : {}),
-      }))
-      : undefined,
-    time: m.time,
-    runId: m.runId,
-    stopReason: m.stopReason || undefined,
-    streaming: false,
-  };
 }
 
 function mergeArchiveRecords(baseMessages, extraMessages) {
@@ -3463,97 +3763,6 @@ function mergeArchiveRecords(baseMessages, extraMessages) {
   return finalizeHistoryMessages(base);
 }
 
-function persistMessageArchive(sessionKey, messages) {
-  const snapshot = messages.slice();
-  const prev = archiveWriteChain.get(sessionKey) || Promise.resolve();
-  const next = prev.catch(() => {}).then(async () => {
-    if (!window.qizi?.writeMessageArchive) return;
-    const result = await window.qizi.writeMessageArchive({ sessionKey, messages: snapshot });
-    if (result && result.ok === false) {
-      console.warn('[qizi] 历史归档未能写入磁盘', result.error);
-    }
-  });
-  archiveWriteChain.set(sessionKey, next);
-  return next;
-}
-
-function writeMessageArchive(sessionKey, archive) {
-  if (!ENABLE_LOCAL_MESSAGE_SAVE) return false;
-  const key = String(sessionKey || '').trim();
-  if (!key) return false;
-  let payload = finalizeHistoryMessages((Array.isArray(archive) ? archive : []).filter(Boolean));
-  const existing = messageArchiveCache.get(key);
-  if (existing && existing.length > payload.length) {
-    payload = mergeArchiveRecords(existing, payload);
-  }
-  messageArchiveCache.set(key, payload);
-  void persistMessageArchive(key, payload);
-  return true;
-}
-
-function appendCompletedMessagesToArchive(sessionKey, candidates) {
-  if (!ENABLE_LOCAL_MESSAGE_SAVE) return;
-  const key = String(sessionKey || '').trim();
-  if (!key || !Array.isArray(candidates) || candidates.length === 0) return;
-  const archive = readRawStoredMessagesForSession(key);
-  let changed = false;
-  for (const raw of candidates) {
-    const record = archiveRecordFromMessage(raw);
-    if (!record) continue;
-    if (!isKnownInHistory(record, archive)) {
-      archive.push(record);
-      changed = true;
-    }
-  }
-  if (!changed) return;
-  if (!writeMessageArchive(key, archive)) {
-    console.warn('[qizi] 历史归档未能保存');
-  }
-}
-
-function appendCompletedMessageToArchive(sessionKey, msg) {
-  appendCompletedMessagesToArchive(sessionKey, [msg]);
-}
-
-function liveMessagesBelongToSession(sessionKey) {
-  if (!sessionKey || messages.length === 0) return false;
-  let tagged = 0;
-  for (const msg of messages) {
-    if (!msg || msg.kind === 'tool') continue;
-    if (!msg.sessionKey) continue;
-    tagged += 1;
-    if (msg.sessionKey !== sessionKey) return false;
-  }
-  return tagged > 0;
-}
-
-async function flushMessageArchive(sessionKey) {
-  const key = String(sessionKey || '').trim();
-  if (!key) return;
-  const pending = archiveWriteChain.get(key);
-  if (pending) {
-    try {
-      await pending;
-    } catch {
-      // ignore
-    }
-  }
-}
-
-function exportHistoryArchiveForSession(sessionKey) {
-  const key = String(sessionKey || '').trim();
-  const stored = readRawStoredMessagesForSession(key);
-  if (key === currentSessionKey && liveMessagesBelongToSession(key)) {
-    const live = [];
-    for (const msg of messages) {
-      const record = archiveRecordFromMessage(msg);
-      if (record) live.push(record);
-    }
-    if (live.length > 0) return mergeArchiveRecords(stored, live);
-  }
-  return finalizeHistoryMessages(stored);
-}
-
 function syncCurrentRunIdFromMessages() {
   let max = currentRunId;
   for (const msg of messages) {
@@ -3562,63 +3771,6 @@ function syncCurrentRunIdFromMessages() {
     if (Number.isFinite(n) && n > max) max = n;
   }
   currentRunId = max;
-}
-
-function listLocalStorageArchives() {
-  const out = [];
-  try {
-    for (let i = 0; i < localStorage.length; i += 1) {
-      const storageKey = localStorage.key(i);
-      if (!storageKey || (!storageKey.startsWith(STORAGE_PREFIX) && storageKey !== LEGACY_STORAGE_KEY)) continue;
-      const raw = localStorage.getItem(storageKey);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) continue;
-      const sessionKey = storageKey === LEGACY_STORAGE_KEY
-        ? DEFAULT_SESSION_KEY
-        : storageKey.slice(STORAGE_PREFIX.length);
-      out.push({
-        storageKey,
-        sessionKey,
-        messages: parsed.map((m) => normalizeUserMessageRecord({ ...m, streaming: false })),
-      });
-    }
-  } catch (err) {
-    console.warn('[qizi] 读取本地历史归档失败', err);
-  }
-  return out;
-}
-
-async function hydrateMessageArchives() {
-  if (!ENABLE_LOCAL_MESSAGE_SAVE || !window.qizi?.listMessageArchives) return;
-  try {
-    const listed = await window.qizi.listMessageArchives();
-    const diskByKey = new Map();
-    for (const entry of listed?.archives || []) {
-      if (!entry?.sessionKey || !Array.isArray(entry.messages)) continue;
-      diskByKey.set(entry.sessionKey, entry.messages);
-      messageArchiveCache.set(entry.sessionKey, entry.messages);
-    }
-    const migratedKeys = [];
-    for (const local of listLocalStorageArchives()) {
-      const disk = diskByKey.get(local.sessionKey) || [];
-      const merged = mergeArchiveRecords(disk, local.messages);
-      messageArchiveCache.set(local.sessionKey, merged);
-      if (!diskByKey.has(local.sessionKey) || merged.length !== disk.length) {
-        const result = await window.qizi.writeMessageArchive({
-          sessionKey: local.sessionKey,
-          messages: merged,
-        });
-        if (!result?.ok) continue;
-      }
-      migratedKeys.push(local.storageKey);
-    }
-    for (const storageKey of migratedKeys) {
-      localStorage.removeItem(storageKey);
-    }
-  } catch (err) {
-    console.warn('[qizi] 迁移历史归档失败', err);
-  }
 }
 
 function historyMessagesMatch(a, b) {
@@ -3743,85 +3895,6 @@ function absorbServerMessages(localMessages, serverMessages) {
   }
   if (!extra.length) return finalizeHistoryMessages(base);
   return finalizeHistoryMessages(base.concat(extra));
-}
-
-function storedMessageIdentity(msg) {
-  const text = String(msg?.text || '').trim();
-  const quote = String(msg?.quote?.text || '').trim();
-  const forward = String(msg?.forward?.text || '').trim();
-  const ms = Number.isFinite(msg?.sentAtMs) ? String(msg.sentAtMs) : '';
-  return `${msg?.who || ''}\0${ms}\0${text}\0${quote}\0${forward}`;
-}
-
-function mixArchiveHash(hash, value) {
-  const text = value == null ? '' : String(value);
-  let next = Math.imul(hash ^ text.length, 16777619);
-  for (let i = 0; i < text.length; i += 1) {
-    next = Math.imul(next ^ text.charCodeAt(i), 16777619);
-  }
-  return next >>> 0;
-}
-
-function historyArchiveSignature(records) {
-  let hash = mixArchiveHash(2166136261, records.length);
-  for (const record of records) {
-    hash = mixArchiveHash(hash, record.who);
-    hash = mixArchiveHash(hash, record.serverId);
-    hash = mixArchiveHash(hash, record.sentAtMs);
-    hash = mixArchiveHash(hash, record.sentTime);
-    hash = mixArchiveHash(hash, record.time);
-    hash = mixArchiveHash(hash, record.text);
-    hash = mixArchiveHash(hash, record.quote?.authorLabel);
-    hash = mixArchiveHash(hash, record.quote?.text);
-    hash = mixArchiveHash(hash, record.forward?.authorLabel);
-    hash = mixArchiveHash(hash, record.forward?.text);
-    hash = mixArchiveHash(hash, record.pendingSend ? 1 : 0);
-    hash = mixArchiveHash(hash, record.stopReason);
-    hash = mixArchiveHash(hash, record.runId);
-    const images = Array.isArray(record.images) ? record.images : [];
-    hash = mixArchiveHash(hash, images.length);
-    for (const image of images) hash = mixArchiveHash(hash, image?.dataUrl);
-    const files = Array.isArray(record.files) ? record.files : [];
-    hash = mixArchiveHash(hash, files.length);
-    for (const file of files) {
-      hash = mixArchiveHash(hash, file?.name);
-      hash = mixArchiveHash(hash, file?.size);
-      hash = mixArchiveHash(hash, file?.mimeType);
-      hash = mixArchiveHash(hash, file?.dataUrl);
-    }
-  }
-  return hash;
-}
-
-const historyPokeSignatures = new Map();
-
-function rememberReconciledHistory(sessionKey, list) {
-  const key = String(sessionKey || '').trim();
-  if (!ENABLE_LOCAL_MESSAGE_SAVE || !key || !Array.isArray(list) || list.length === 0) return;
-  const records = [];
-  const seen = new Set();
-  for (const raw of list) {
-    const record = archiveRecordFromMessage(raw);
-    if (!record) continue;
-    const id = record.serverId || storedMessageIdentity(record);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    records.push(record);
-  }
-  if (!records.length) return;
-  const existing = readRawStoredMessagesForSession(key);
-  let known = historyPokeSignatures.get(key);
-  if (known == null) {
-    known = historyArchiveSignature(existing);
-    historyPokeSignatures.set(key, known);
-  }
-  const payload = mergeArchiveRecords(existing, records);
-  const signature = historyArchiveSignature(payload);
-  if (signature === known) return;
-  historyPokeSignatures.set(key, signature);
-  messageArchiveCache.set(key, payload);
-  void persistMessageArchive(key, payload);
-  if (window.qizi?.pokeHistoryWindow) void window.qizi.pokeHistoryWindow();
 }
 
 function syncedArchiveList(sessionKey, serverMessages, localMessages) {
@@ -4272,88 +4345,14 @@ function pruneUnreadAgentsToCatalog() {
   saveUnreadAgentIds();
 }
 
-function normalizeMessageSoundId(value) {
-  const id = String(value || '').trim();
-  return MESSAGE_SOUNDS.some((sound) => sound.id === id) ? id : MESSAGE_SOUNDS[0].id;
-}
 
-function applyMessageSoundSettings(snapshot) {
-  messageSoundEnabled = snapshot?.messageSoundEnabled === true;
-  messageSoundId = normalizeMessageSoundId(snapshot?.messageSoundId);
-}
 
-function syncMessageSoundSelectEnabled() {
-  if (!settingsMessageSoundSelect) return;
-  settingsMessageSoundSelect.disabled = settingsMessageSound?.checked !== true;
-}
 
 let messageSoundPreviewToken = 0;
 let messageSoundPreviewAudio = null;
 
-function stopMessageSoundPreview() {
-  messageSoundPreviewToken += 1;
-  if (messageSoundPreviewAudio) {
-    messageSoundPreviewAudio.pause();
-    messageSoundPreviewAudio.src = '';
-    messageSoundPreviewAudio = null;
-  }
-  settingsSoundPreviewBtn?.classList.remove('is-playing');
-}
 
-function playMessageSoundPreview() {
-  messageSoundPreviewToken += 1;
-  const token = messageSoundPreviewToken;
-  if (messageSoundPreviewAudio) {
-    messageSoundPreviewAudio.pause();
-    messageSoundPreviewAudio.src = '';
-    messageSoundPreviewAudio = null;
-  }
-  const id = settingsMessageSoundSelect?.value || messageSoundId;
-  const sound = MESSAGE_SOUNDS.find((entry) => entry.id === id) || MESSAGE_SOUNDS[0];
-  let played = 0;
-  settingsSoundPreviewBtn?.classList.add('is-playing');
-  const playOnce = () => {
-    if (token !== messageSoundPreviewToken) return;
-    if (played >= 3) {
-      settingsSoundPreviewBtn?.classList.remove('is-playing');
-      return;
-    }
-    played += 1;
-    const audio = new Audio(sound.file);
-    messageSoundPreviewAudio = audio;
-    audio.loop = false;
-    audio.addEventListener('ended', () => {
-      if (token !== messageSoundPreviewToken) return;
-      window.setTimeout(playOnce, 500);
-    });
-    audio.play().catch(() => {
-      if (token !== messageSoundPreviewToken) return;
-      settingsSoundPreviewBtn?.classList.remove('is-playing');
-    });
-  };
-  playOnce();
-}
 
-function maybePlayNewMessageSound(payload) {
-  if (!messageSoundEnabled) return;
-  const runId = String(payload?.gatewayRunId || '').trim();
-  if (!runId || soundedRunIds.has(runId)) return;
-  const now = Date.now();
-  soundedRunIds.set(runId, now);
-  if (soundedRunIds.size > 80) {
-    for (const [id, at] of soundedRunIds) {
-      if (now - at > 10 * 60 * 1000) soundedRunIds.delete(id);
-    }
-  }
-  const sound = MESSAGE_SOUNDS.find((entry) => entry.id === messageSoundId) || MESSAGE_SOUNDS[0];
-  try {
-    const audio = new Audio(sound.file);
-    audio.loop = false;
-    void audio.play();
-  } catch {
-    // 浏览器或系统拒绝播放时保持静默
-  }
-}
 
 function markAgentUnread(agentId) {
   const id = String(agentId || '').trim();
@@ -4446,7 +4445,25 @@ function openMessageHistoryWindow() {
   });
 }
 
-window.qiziExportHistoryArchive = exportHistoryArchiveForSession;
+window.qizi.onArchiveFlush?.(async (payload) => {
+  const requestId = payload?.requestId;
+  try {
+    const sessionKey = String(payload?.sessionKey || '').trim();
+    if (sessionKey) {
+      await ensureMessageArchiveLoaded(sessionKey);
+      const exported = exportHistoryArchiveForSession(sessionKey);
+      if (exported.length) writeMessageArchive(sessionKey, exported);
+      await flushMessageArchive(sessionKey);
+    }
+    window.qizi.finishArchiveFlush?.({ requestId, ok: true });
+  } catch (err) {
+    window.qizi.finishArchiveFlush?.({ requestId, ok: false, error: err?.message || 'flush failed' });
+  }
+});
+window.qizi.onCopyEditDeliver?.(async (payload) => {
+  const result = await deliverCopyEditPrompt(payload?.text, payload?.sessionKey);
+  window.qizi.finishCopyEditDeliver?.({ requestId: payload?.requestId, result });
+});
 
 function applyAgentCatalog(agents) {
   agentCatalog = new Map();
@@ -4546,11 +4563,8 @@ function syncMemoryToArchive(sessionKey = currentSessionKey) {
 }
 
 function loadMessages() {
-  if (!ENABLE_LOCAL_MESSAGE_SAVE) {
-    messages = [];
-    return;
-  }
-  messages = readStoredMessagesForSession(currentSessionKey);
+  // 主窗口只显示当前网关会话。本地归档留给历史窗口，上下文为 0 的空会话不能先被旧气泡填满。
+  messages = [];
 }
 
 function readStoredMessagesForSession(sessionKey) {
@@ -4590,6 +4604,7 @@ async function refreshSessionFromGateway(sessionKey, options = {}) {
   const waitForChange = options.waitForChange === true;
   const maxRetries = Number.isFinite(options.retries) ? options.retries : 0;
   let baselineSig = null;
+  await ensureMessageArchiveLoaded(sessionKey);
   if (waitForChange) {
     baselineSig = historySignature(readStoredMessagesForSession(sessionKey));
   }
@@ -4873,13 +4888,17 @@ function applyCurrentSessionContinuation(payload) {
 
   if (payload.state === 'final' || payload.state === 'aborted' || payload.state === 'error') {
     const runId = activeRunId;
-    ensureChatTimeline().enqueueDone({
-      runId,
-      text: payload.text,
-      error: payload.state === 'error' ? (payload.error || 'chat error') : null,
-      aborted: payload.state === 'aborted',
-      replace: payload.replace === true,
-    });
+    if (payload.state === 'final' && (runId == null || !findAssistantStreamTarget(runId))) {
+      void reconcileOpenSessionTail();
+    } else {
+      ensureChatTimeline().enqueueDone({
+        runId,
+        text: payload.text,
+        error: payload.state === 'error' ? (payload.error || 'chat error') : null,
+        aborted: payload.state === 'aborted',
+        replace: payload.replace === true,
+      });
+    }
     if (!busy) setStatus('已连接', 'ok');
   }
 }
@@ -5054,11 +5073,12 @@ function historyViewMovedOn(epoch, sessionKey) {
 
 /** 一轮结束时对最新一页，把本地还没有的消息补上并保存。 */
 async function reconcileOpenSessionTail() {
-  if (handoffRunning) return false;
+  if (handoffUi.isRunning()) return false;
   if (!ENABLE_GATEWAY_HISTORY_SYNC || !window.qizi?.loadHistory) return false;
   if (gatewayTailWouldInterruptLiveRun()) return false;
   const epochAtStart = chatScopeEpoch;
   const sessionAtStart = currentSessionKey;
+  await ensureMessageArchiveLoaded(sessionAtStart);
   let tail = null;
   try {
     tail = await window.qizi.loadHistory({ scope: 'tail' });
@@ -5066,10 +5086,11 @@ async function reconcileOpenSessionTail() {
     console.warn('[qizi] 拉取最新一页失败', err);
     return false;
   }
-  if (handoffRunning) return false;
+  if (handoffUi.isRunning()) return false;
   if (!tail?.ok || !Array.isArray(tail.messages)) return false;
   const tailKey = String(tail.sessionKey || sessionAtStart).trim();
   if (historyViewMovedOn(epochAtStart, sessionAtStart) || (tailKey && tailKey !== currentSessionKey)) {
+    if (tailKey) await ensureMessageArchiveLoaded(tailKey);
     rememberReconciledHistory(
       tailKey,
       absorbServerMessages(readRawStoredMessagesForSession(tailKey), tail.messages),
@@ -5099,11 +5120,12 @@ function gatewayTailWouldInterruptLiveRun() {
 async function syncHistoryFromGatewayOnce(options = {}) {
   if (!ENABLE_GATEWAY_HISTORY_SYNC) return;
   // 交接摘要还在同一条旧会话里生成。这期间去同步，会把摘要提示、压缩提示和旧聊天一起画出来。
-  if (handoffRunning && options.freshSession !== true) return;
+  if (handoffUi.isRunning() && options.freshSession !== true) return;
   if (sessionSwitchSettling && options.duringSwitch !== true) return;
   if (!window.qizi.loadHistory) return;
   const epochAtStart = chatScopeEpoch;
   const sessionAtStart = currentSessionKey;
+  await ensureMessageArchiveLoaded(sessionAtStart);
   const fullPromise = window.qizi.loadHistory().catch((err) => {
     console.warn('[qizi] 拉取服务端历史失败', err);
     return null;
@@ -5176,7 +5198,7 @@ async function syncHistoryFromGatewayOnce(options = {}) {
 
     if (result.messages.length === 0 && messages.length > 0 && options.allowEmptyServer !== true) return;
 
-    if (handoffRunning && options.freshSession !== true) return;
+    if (handoffUi.isRunning() && options.freshSession !== true) return;
     const priorInflight = options.freshSession ? [] : messages.filter((m) => m.streaming);
     // 新会话只显示网关重置后的记录。旧会话里没对上编号、还标着待确认的用户气泡
     // 不能再贴到新会话末尾，那些话已经留在历史归档里。
@@ -5405,411 +5427,54 @@ function setModelBadgeText(text) {
   if (modelBadge) modelBadge.textContent = text || '—';
 }
 
-const CONTEXT_RING_CIRCUMFERENCE = 2 * Math.PI * 6.5;
-let contextUsageDetail = null;
-let handoffCountdownTimer = null;
-let handoffCountdownLeft = 0;
-let handoffCountdownSessionKey = '';
-let handoffRunning = false;
-let handoffDismissedSignature = '';
-const handoffCooldownBySession = new Map();
-
-function handoffStateSignature(sessionKey) {
-  const last = messages[messages.length - 1];
-  return `${sessionKey || ''}:${messages.length}:${last?.serverId || last?.id || ''}`;
-}
-
-function hideHandoffBar() {
-  if (!composerHandoffBarEl) return;
-  composerHandoffBarEl.hidden = true;
-  composerHandoffBarEl.classList.remove('is-running');
-}
-
-function cancelHandoffCountdown({ rememberDismiss = false } = {}) {
-  if (handoffCountdownTimer) {
-    clearInterval(handoffCountdownTimer);
-    handoffCountdownTimer = null;
-  }
-  handoffCountdownLeft = 0;
-  handoffCountdownSessionKey = '';
-  if (rememberDismiss && currentSessionKey) {
-    handoffDismissedSignature = handoffStateSignature(currentSessionKey);
-  }
-  if (!handoffRunning) hideHandoffBar();
-}
-
-function applyAutoHandoffSettings(snapshot) {
-  autoHandoffEnabled = snapshot?.autoHandoffEnabled !== false;
-  const threshold = Math.round(Number(snapshot?.autoHandoffThreshold));
-  autoHandoffThreshold = Number.isFinite(threshold) ? Math.max(50, Math.min(95, threshold)) : 75;
-  if (settingsAutoHandoff) settingsAutoHandoff.checked = autoHandoffEnabled;
-  if (!autoHandoffEnabled) cancelHandoffCountdown();
-}
-
-async function setAutoHandoffEnabledFromPopover(enabled) {
-  autoHandoffEnabled = enabled === true;
-  if (settingsAutoHandoff) settingsAutoHandoff.checked = autoHandoffEnabled;
-  if (!autoHandoffEnabled) cancelHandoffCountdown();
-  try {
-    if (window.qizi?.saveSettings) {
-      const result = await window.qizi.saveSettings({ autoHandoffEnabled });
-      if (result?.ok && result.snapshot) applyAutoHandoffSettings(result.snapshot);
-    }
-  } catch {
-    // ignore persistence errors; local toggle remains responsive
-  }
-}
-
-async function ensureArchiveSavedBeforeHandoff(targetSessionKey) {
-  try {
-    if (window.qizi?.loadHistory) {
-      const full = await window.qizi.loadHistory();
-      if (full?.ok && Array.isArray(full.messages) && full.messages.length > 0) {
-        const key = String(full.sessionKey || targetSessionKey).trim();
-        if (key === targetSessionKey) {
-          rememberReconciledHistory(
-            targetSessionKey,
-            syncedArchiveList(targetSessionKey, full.messages),
-          );
-        }
-      }
-    }
-  } catch {
-    // fallback to archiving in-memory completed messages
-  }
-  appendCompletedMessagesToArchive(
-    targetSessionKey,
-    messages.filter((m) => !m.streaming && !m.queued && m.kind !== 'tool'),
-  );
-  await flushMessageArchive(targetSessionKey);
-}
-
-async function executeSessionHandoff({ manual = false } = {}) {
-  if (handoffRunning || !window.qizi?.handoffSession) return;
-  const targetSessionKey = currentSessionKey;
-  if (!targetSessionKey || busy || isLocalOwnedActiveRun()) {
-    if (manual) setStatus('当前会话正在回复中，稍后再交接', 'error');
-    return;
-  }
-  cancelHandoffCountdown();
-  hideContextUsagePopup();
-  handoffRunning = true;
-  if (composerHandoffBarEl) {
-    composerHandoffBarEl.classList.add('is-running');
-    if (composerHandoffTextEl) composerHandoffTextEl.textContent = '正在存档历史并提炼新会话摘要…';
-    if (handoffNowBtn) handoffNowBtn.disabled = true;
-    if (handoffCancelBtn) handoffCancelBtn.disabled = true;
-    composerHandoffBarEl.hidden = false;
-  }
-  try {
-    await ensureArchiveSavedBeforeHandoff(targetSessionKey);
-    const result = await window.qizi.handoffSession({ sessionKey: targetSessionKey });
-    if (!result?.ok) {
-      setStatus(result?.error || '自动交接失败，原会话未改动', 'error');
-      handoffDismissedSignature = handoffStateSignature(targetSessionKey);
-      return;
-    }
-    handoffCooldownBySession.set(targetSessionKey, Date.now());
-    handoffDismissedSignature = '';
-    if (targetSessionKey === currentSessionKey) {
-      liveSessionSnapshots.delete(targetSessionKey);
-      lastSyncedHistorySignature = '';
-      // 先丢掉旧会话的内存气泡。其中没对上网关编号、仍标着待确认的用户消息
-      // 会在和新会话合并时被重新贴到末尾，看起来就像交接后留下两句旧话。
-      messages = [];
-      await syncHistoryFromGateway({ allowEmptyServer: true, force: true, freshSession: true });
-      liveSessionSnapshots.set(targetSessionKey, messages.slice());
-      await refreshSessionInfo();
-      setStatus('已开启新会话，旧聊天记录保留在历史窗口', 'ok');
-    }
-  } catch (err) {
-    setStatus(err?.message || '自动交接失败', 'error');
-    handoffDismissedSignature = handoffStateSignature(targetSessionKey);
-  } finally {
-    handoffRunning = false;
-    if (handoffNowBtn) handoffNowBtn.disabled = false;
-    if (handoffCancelBtn) handoffCancelBtn.disabled = false;
-    hideHandoffBar();
-  }
-}
-
-function maybeScheduleAutoHandoff(detail) {
-  if (!autoHandoffEnabled || !connected || handoffRunning) return;
-  if (busy || isLocalOwnedActiveRun() || pendingOutbound) return;
-  if (window.MeetingView?.isVisible?.()) return;
-  if (!currentSessionKey || !detail) return;
-  const used = detail.used;
-  const max = detail.max;
-  if (used == null || max == null || max <= 0) return;
-  const pct = detail.percent != null ? detail.percent : Math.min(100, Math.round((used / max) * 100));
-  if (pct < autoHandoffThreshold) {
-    if (handoffCountdownTimer && handoffCountdownSessionKey === currentSessionKey) {
-      cancelHandoffCountdown();
-    }
-    return;
-  }
-  if (String(inputEl?.value || '').trim()) return;
-  const lastAt = handoffCooldownBySession.get(currentSessionKey) || 0;
-  if (Date.now() - lastAt < 60_000) return;
-  const sig = handoffStateSignature(currentSessionKey);
-  if (sig === handoffDismissedSignature) return;
-  if (handoffCountdownTimer && handoffCountdownSessionKey === currentSessionKey) return;
-
-  cancelHandoffCountdown();
-  handoffCountdownSessionKey = currentSessionKey;
-  handoffCountdownLeft = 5;
-  const paintBar = () => {
-    if (composerHandoffTextEl) {
-      composerHandoffTextEl.textContent = `上下文已达 ${pct}% · ${handoffCountdownLeft} 秒后开启新会话（旧记录保留在历史中）`;
-    }
-  };
-  paintBar();
-  if (composerHandoffBarEl) {
-    composerHandoffBarEl.classList.remove('is-running');
-    composerHandoffBarEl.hidden = false;
-  }
-  maybePlayNewMessageSound({ gatewayRunId: `handoff-countdown:${sig}` });
-
-  handoffCountdownTimer = setInterval(() => {
-    if (
-      !autoHandoffEnabled
-      || !connected
-      || busy
-      || isLocalOwnedActiveRun()
-      || pendingOutbound
-      || window.MeetingView?.isVisible?.()
-      || handoffCountdownSessionKey !== currentSessionKey
-      || String(inputEl?.value || '').trim()
-    ) {
-      cancelHandoffCountdown();
-      return;
-    }
-    handoffCountdownLeft -= 1;
-    if (handoffCountdownLeft <= 0) {
-      void executeSessionHandoff({ manual: false });
-      return;
-    }
-    paintBar();
-  }, 1000);
-}
-
-if (handoffNowBtn) {
-  handoffNowBtn.addEventListener('click', () => {
-    void executeSessionHandoff({ manual: true });
-  });
-}
-if (handoffCancelBtn) {
-  handoffCancelBtn.addEventListener('click', () => {
-    cancelHandoffCountdown({ rememberDismiss: true });
-  });
-}
-if (inputEl) {
-  inputEl.addEventListener('input', () => {
-    if (handoffCountdownTimer && String(inputEl.value || '').trim()) {
-      cancelHandoffCountdown();
-    }
-  });
-}
-
-function formatContextTokens(value) {
-  if (value == null || !Number.isFinite(Number(value))) return '—';
-  const tokens = Math.max(0, Number(value));
-  if (tokens < 1000) return String(Math.round(tokens));
-  if (tokens < 1_000_000) {
-    const thousands = (tokens / 1000).toFixed(1).replace(/\.0$/, '');
-    if (Number(thousands) < 1000) return `${thousands}k`;
-  }
-  return `${(tokens / 1_000_000).toFixed(1).replace(/\.0$/, '')}m`;
-}
-
-function formatContextUsd(value) {
-  if (value == null || !Number.isFinite(Number(value))) return null;
-  const amount = Number(value);
-  const abs = Math.abs(amount);
-  if (abs === 0) return '$0.00';
-  if (abs >= 1) {
-    return new Intl.NumberFormat('en-US', {
-      style: 'currency',
-      currency: 'USD',
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    }).format(amount);
-  }
-  if (abs >= 0.01) return `$${amount.toFixed(3)}`;
-  return `$${amount.toFixed(4)}`;
-}
-
-function appendContextStat(list, label, value) {
-  if (value == null || value === '') return;
-  const item = document.createElement('div');
-  item.className = 'context-usage-stat';
-  const name = document.createElement('dt');
-  name.textContent = label;
-  const number = document.createElement('dd');
-  number.textContent = value;
-  item.appendChild(name);
-  item.appendChild(number);
-  list.appendChild(item);
-}
-
-function appendContextHandoffControls(hasWindow) {
-  if (!contextUsagePopover) return;
-  const handoffBox = document.createElement('div');
-  handoffBox.className = 'context-usage-handoff';
-  const toggleLabel = document.createElement('label');
-  toggleLabel.className = 'context-usage-toggle';
-  const toggleText = document.createElement('span');
-  toggleText.textContent = `空闲自动交接新会话（≥${autoHandoffThreshold}%）`;
-  const toggleInput = document.createElement('input');
-  toggleInput.type = 'checkbox';
-  toggleInput.checked = autoHandoffEnabled;
-  toggleInput.addEventListener('change', () => {
-    void setAutoHandoffEnabledFromPopover(toggleInput.checked);
-  });
-  toggleLabel.append(toggleText, toggleInput);
-  handoffBox.append(toggleLabel);
-  if (hasWindow) {
-    const handoffBtn = document.createElement('button');
-    handoffBtn.type = 'button';
-    handoffBtn.className = 'context-usage-handoff-btn';
-    handoffBtn.textContent = handoffRunning ? '正在交接新会话…' : '立即提炼摘要并开新会话';
-    handoffBtn.disabled = handoffRunning || busy || isLocalOwnedActiveRun() || !connected;
-    handoffBtn.addEventListener('click', () => {
-      void executeSessionHandoff({ manual: true });
-    });
-    handoffBox.append(handoffBtn);
-  }
-  contextUsagePopover.appendChild(handoffBox);
-}
-
-function renderContextUsagePopover(detail) {
-  if (!contextUsagePopover) return;
-  contextUsagePopover.innerHTML = '';
-  if (detail?.used == null || detail?.max == null || detail.max <= 0) {
-    const empty = document.createElement('div');
-    empty.className = 'context-usage-empty';
-    empty.textContent = '还没有上下文用量。';
-    contextUsagePopover.appendChild(empty);
-    appendContextHandoffControls(false);
-    return;
-  }
-  const pct = detail.percent != null
-    ? detail.percent
-    : Math.min(100, Math.round((detail.used / detail.max) * 100));
-  const approx = detail.fresh === false ? '~' : '';
-  const header = document.createElement('div');
-  header.className = 'context-usage-header';
-  const title = document.createElement('span');
-  title.className = 'context-usage-title';
-  title.textContent = '上下文窗口';
-  const value = document.createElement('strong');
-  value.className = 'context-usage-value';
-  value.textContent = `${approx}${formatContextTokens(detail.used)} / ${formatContextTokens(detail.max)} · ${approx}${pct}%`;
-  header.appendChild(title);
-  header.appendChild(value);
-  contextUsagePopover.appendChild(header);
-
-  const bar = document.createElement('div');
-  bar.className = 'context-usage-bar';
-  bar.setAttribute('role', 'progressbar');
-  bar.setAttribute('aria-valuemin', '0');
-  bar.setAttribute('aria-valuemax', '100');
-  bar.setAttribute('aria-valuenow', String(pct));
-  bar.setAttribute('aria-label', '上下文窗口');
-  const fill = document.createElement('span');
-  fill.style.width = `${pct}%`;
-  bar.appendChild(fill);
-  contextUsagePopover.appendChild(bar);
-
-  const runLabel = document.createElement('div');
-  runLabel.className = 'context-usage-section';
-  runLabel.textContent = '最近一次运行的词元数';
-  contextUsagePopover.appendChild(runLabel);
-  const runStats = document.createElement('dl');
-  runStats.className = 'context-usage-stats';
-  appendContextStat(runStats, '输入', formatContextTokens(detail.input));
-  appendContextStat(runStats, '输出', formatContextTokens(detail.output));
-  const costText = formatContextUsd(detail.cost);
-  if (costText) appendContextStat(runStats, '预估费用', costText);
-  contextUsagePopover.appendChild(runStats);
-
-  const costs = detail.costByType || {};
-  const costRows = [
-    ['输入', costs.input],
-    ['输出', costs.output],
-    ['缓存读取', costs.cacheRead],
-    ['缓存写入', costs.cacheWrite],
-  ].filter(([, amount]) => typeof amount === 'number' && amount > 0);
-  if (costRows.length) {
-    const costLabel = document.createElement('div');
-    costLabel.className = 'context-usage-section';
-    costLabel.textContent = '按类型统计费用';
-    contextUsagePopover.appendChild(costLabel);
-    const costStats = document.createElement('dl');
-    costStats.className = 'context-usage-stats';
-    for (const [label, amount] of costRows) {
-      appendContextStat(costStats, label, formatContextUsd(amount));
-    }
-    contextUsagePopover.appendChild(costStats);
-  }
-  appendContextHandoffControls(true);
-}
-
-function updateContextMeter(detail = {}) {
-  contextUsageDetail = detail;
-  if (!contextMeter || !contextRingFill || !contextRingBtn) return;
-  const used = detail.used;
-  const max = detail.max;
-  const hasWindow = used != null && max != null && max > 0;
-  const pct = hasWindow
-    ? (detail.percent != null ? detail.percent : Math.min(100, Math.round((used / max) * 100)))
-    : 0;
-  contextRingFill.style.strokeDasharray = CONTEXT_RING_CIRCUMFERENCE.toFixed(2);
-  contextRingFill.style.strokeDashoffset = (CONTEXT_RING_CIRCUMFERENCE * (1 - pct / 100)).toFixed(2);
-  contextMeter.classList.toggle('is-elevated', hasWindow && pct >= 55 && pct < autoHandoffThreshold);
-  contextMeter.classList.toggle('is-warning', hasWindow && pct >= autoHandoffThreshold);
-  const approx = detail.fresh === false ? '约 ' : '';
-  const summary = hasWindow
-    ? `上下文窗口 ${approx}${formatContextTokens(used)} / ${formatContextTokens(max)}，${approx}${pct}%`
-    : '上下文用量';
-  contextRingBtn.title = summary;
-  contextRingBtn.setAttribute('aria-label', summary);
-  if (contextUsagePopover && !contextUsagePopover.hidden) renderContextUsagePopover(detail);
-  maybeScheduleAutoHandoff(detail);
-}
-
-function hideContextUsagePopup() {
-  if (!contextUsagePopover) return;
-  contextUsagePopover.hidden = true;
-  contextUsagePopover.innerHTML = '';
-  if (contextRingBtn) {
-    contextRingBtn.classList.remove('open');
-    contextRingBtn.setAttribute('aria-expanded', 'false');
-  }
-}
-
-function showContextUsagePopup() {
-  if (!contextUsagePopover || !contextRingBtn) return;
-  if (!contextUsagePopover.hidden) {
-    hideContextUsagePopup();
-    return;
-  }
-  hideAgentPopup();
-  hideCommandPopup();
-  hideModelPopup();
-  hideSessionControlsPopup();
-  hidePermissionPopup();
-  hideChannelPopup();
-  hideContextUsagePopup();
-  hideAttachPopup();
-  hideEmojiPicker();
-  hideAppMenu();
-  renderContextUsagePopover(contextUsageDetail);
-  contextUsagePopover.hidden = false;
-  contextRingBtn.classList.add('open');
-  contextRingBtn.setAttribute('aria-expanded', 'true');
-}
-
+const handoffUi = window.HandoffUi.create({
+  getMessages: () => messages,
+  setMessages: (next) => { messages = next; },
+  sessionKey: () => currentSessionKey,
+  autoHandoffEnabled: () => autoHandoffEnabled,
+  setAutoHandoffEnabled: (value) => { autoHandoffEnabled = value; },
+  autoHandoffThreshold: () => autoHandoffThreshold,
+  setAutoHandoffThreshold: (value) => { autoHandoffThreshold = value; },
+  isBusy: () => busy,
+  isConnected: () => connected,
+  hasPendingOutbound: () => pendingOutbound,
+  isLocalOwnedActiveRun,
+  setStatus,
+  bumpChatEpoch: () => { chatScopeEpoch += 1; },
+  deleteLiveSnapshot: (key) => { liveSessionSnapshots.delete(key); },
+  rememberLiveSnapshot: rememberLiveSessionSnapshot,
+  setLastSyncedSignature: (value) => { lastSyncedHistorySignature = value; },
+  maybePlayNewMessageSound,
+  rememberReconciledHistory,
+  syncedArchiveList,
+  appendCompletedMessagesToArchive,
+  flushMessageArchive,
+  syncHistoryFromGateway,
+  refreshSessionInfo: (...args) => refreshSessionInfo(...args),
+  parseAgentId: parseAgentIdFromSessionKey,
+  formatAgentLabel,
+  agentCatalogGet: (id) => agentCatalog.get(id),
+  inputEl: () => inputEl,
+  hideAgentPopup,
+  hideCommandPopup,
+  hideModelPopup,
+  hideSessionControlsPopup,
+  hidePermissionPopup,
+  hideChannelPopup,
+  hideAttachPopup,
+  hideEmojiPicker,
+  hideAppMenu,
+});
+const {
+  refreshHandoffBarForAgent,
+  cancelHandoffCountdown,
+  applyAutoHandoffSettings,
+  executeSessionHandoff,
+  maybeScheduleAutoHandoff,
+  updateContextMeter,
+  hideContextUsagePopup,
+  showContextUsagePopup,
+} = handoffUi;
 async function refreshSessionInfo() {
   if (!window.qizi.getSessionInfo) return;
   try {
@@ -6095,8 +5760,8 @@ function showSessionMessages(sessionKey) {
     messages = parked.slice();
     return;
   }
-  // 此时 currentSessionKey 已经是下一本，内存里的 messages 仍是上一本。只读这一本的存档。
-  messages = finalizeHistoryMessages(readRawStoredMessagesForSession(sessionKey));
+  // 此时 currentSessionKey 已经是下一本。等网关历史回来再画，不用这一本的归档先占满窗口。
+  messages = [];
 }
 
 function assistantTextCovers(shown, incoming) {
@@ -6176,7 +5841,6 @@ function adoptBackgroundRun(summary) {
 }
 
 async function switchToAgent(agentId) {
-  cancelHandoffCountdown();
   if (window.MeetingView?.isVisible?.()) {
     window.MeetingView.leaveView();
   }
@@ -6205,14 +5869,16 @@ async function switchToAgent(agentId) {
   });
   if (prevSessionKey) {
     syncMemoryToArchive(prevSessionKey);
-    liveSessionSnapshots.set(prevSessionKey, messages);
+    rememberLiveSessionSnapshot(prevSessionKey, messages);
   }
 
   const nextSessionKey = shellSessionKeyForAgent(agentId);
+  void ensureMessageArchiveLoaded(nextSessionKey);
   chatScopeEpoch += 1;
   resetChatTimeline();
   currentSessionKey = nextSessionKey;
   currentAgentId = agentId;
+  refreshHandoffBarForAgent();
   clearAgentUnread(agentId);
   userAborted = false;
   pendingImages = [];
@@ -6237,6 +5903,7 @@ async function switchToAgent(agentId) {
     if (!result?.ok) {
       currentSessionKey = prevSessionKey;
       currentAgentId = prevAgentId;
+      refreshHandoffBarForAgent();
       chatScopeEpoch += 1;
       resetChatTimeline();
       showSessionMessages(prevSessionKey);
@@ -6250,6 +5917,7 @@ async function switchToAgent(agentId) {
     if (result.mainKey) rememberShellMainKey({ mainKey: result.mainKey });
     if (result.sessionKey && result.sessionKey !== currentSessionKey) {
       currentSessionKey = result.sessionKey;
+      refreshHandoffBarForAgent();
       if (!messages.some((message) => message.streaming)) {
         messages = [];
         loadMessages();
@@ -6291,6 +5959,7 @@ async function switchToAgent(agentId) {
     if (token !== agentSwitchToken) return;
     currentSessionKey = prevSessionKey;
     currentAgentId = prevAgentId;
+    refreshHandoffBarForAgent();
     debugEvent('session', 'switch_agent_failed', {
       agentId,
       fallbackSessionKey: prevSessionKey,
@@ -7470,7 +7139,7 @@ function applyAgentLifecycle(payload) {
 function setBusy(value) {
   const wasBusy = busy;
   busy = value;
-  if (value) cancelHandoffCountdown();
+  if (value && handoffUi.isPromptFor(currentSessionKey)) cancelHandoffCountdown();
   updateComposerSendBtn();
   if (value) startRunActivity({ reset: !wasBusy && !runActivityTimer });
   else {
@@ -8025,7 +7694,7 @@ function ensureBackgroundSnapshot(sessionKey) {
   let list = liveSessionSnapshots.get(sessionKey);
   if (!list) {
     list = exportHistoryArchiveForSession(sessionKey).map((message) => ({ ...message }));
-    liveSessionSnapshots.set(sessionKey, list);
+    rememberLiveSessionSnapshot(sessionKey, list);
   }
   return list;
 }
@@ -8339,27 +8008,7 @@ if (msgContextMenuEl) {
   });
 }
 
-function onContextMenuSurfaceClick(e) {
-  if (msgContextMenuEl && !msgContextMenuEl.hidden) {
-    if (messageContextMenuJitterWindow()) return;
-    if (!e.target.closest('#msg-context-menu')) hideMessageContextMenu();
-  }
-  if (composerContextMenuEl && !composerContextMenuEl.hidden) {
-    if (!e.target.closest('#composer-context-menu')) hideComposerContextMenu();
-  }
-}
-document.addEventListener('click', onContextMenuSurfaceClick);
 
-if (composerContextMenuEl) {
-  composerContextMenuEl.addEventListener('click', (e) => {
-    const item = e.target.closest('[data-action]');
-    if (!item || item.disabled) return;
-    handleComposerContextAction(item.dataset.action);
-  });
-}
-
-bindComposerInputContextMenu(inputEl);
-bindComposerInputContextMenu(document.getElementById('meeting-owner-input'));
 window.bindComposerMarkdownInput?.(inputEl);
 
 if (composerQuoteRemoveEl) {
@@ -8558,102 +8207,6 @@ inputEl.addEventListener('qizi-composer-files', (event) => {
   void ingestDroppedFiles({ files, items: [] });
 });
 
-const screenshotBtn = document.getElementById('screenshot-btn');
-if (screenshotBtn) {
-  screenshotBtn.addEventListener('click', async () => {
-    if (!claimAttachItemActivate()) return;
-    screenshotBtn.disabled = true;
-    const oldTitle = screenshotBtn.title;
-    screenshotBtn.title = '选个区域...';
-    try {
-      const result = await window.qizi.captureScreenshot();
-      if (!result.ok) {
-        if (result.canceled) return; // 用户按 Esc
-        setStatus(`截屏失败: ${result.error || ''}`, 'error');
-        return;
-      }
-      // 把 dataUrl 存到 pendingImages，预览区显示缩略图
-      const ok = await addPendingImageDataUrl(result.dataUrl);
-      if (!ok) {
-        setStatus('截屏图片处理失败', 'error');
-        return;
-      }
-      inputEl.focus();
-      setStatus('截屏完成，可发送', 'ok');
-    } finally {
-      screenshotBtn.disabled = false;
-      screenshotBtn.title = oldTitle;
-    }
-  });
-}
-
-const pickImageBtn = document.getElementById('pick-image-btn');
-if (pickImageBtn) {
-  pickImageBtn.addEventListener('click', async () => {
-    if (!claimAttachItemActivate()) return;
-    pickImageBtn.disabled = true;
-    const oldTitle = pickImageBtn.title;
-    pickImageBtn.title = '选图中…';
-    try {
-      const result = await window.qizi.pickImages();
-      if (!result?.ok) {
-        if (result?.canceled) return;
-        setStatus(`选图失败: ${result?.error || ''}`, 'error');
-        return;
-      }
-      let added = 0;
-      let skipped = 0;
-      for (const img of result.images || []) {
-        const ok = await addPendingImageDataUrl(img.dataUrl);
-        if (ok) added++;
-        else skipped++;
-      }
-      if (added > 0) {
-        inputEl.focus();
-        setStatus(`已选 ${added} 张图，可发送`, 'ok');
-      } else if (skipped > 0) {
-        setStatus('图片未能加入（格式不支持或已达上限）', 'error');
-      }
-    } finally {
-      pickImageBtn.disabled = false;
-      pickImageBtn.title = oldTitle;
-    }
-  });
-}
-
-const pickFileBtn = document.getElementById('pick-file-btn');
-if (pickFileBtn) {
-  pickFileBtn.addEventListener('click', async () => {
-    if (!claimAttachItemActivate()) return;
-    pickFileBtn.disabled = true;
-    const oldTitle = pickFileBtn.title;
-    pickFileBtn.title = '选文件中…';
-    try {
-      const result = await window.qizi.pickFiles();
-      if (!result?.ok) {
-        if (result?.canceled) return;
-        setStatus(`选文件失败: ${result?.error || ''}`, 'error');
-        return;
-      }
-      let added = 0;
-      let skipped = 0;
-      for (const file of result.files || []) {
-        const ok = addPendingFileEntry(file);
-        if (ok) added++;
-        else skipped++;
-      }
-      if (added > 0) {
-        inputEl.focus();
-        setStatus(`已选 ${added} 个文件，可发送`, 'ok');
-      } else if (skipped > 0) {
-        setStatus('文件未能加入（已达上限）', 'error');
-      }
-    } finally {
-      pickFileBtn.disabled = false;
-      pickFileBtn.title = oldTitle;
-    }
-  });
-}
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && busy && document.activeElement !== inputEl) {
@@ -8861,96 +8414,10 @@ resetInputHeight();
 updateComposerSendBtn();
 
 // ===== 拖拽图片或文件到窗口 =====
-function isFileDrag(e) {
-  if (!e.dataTransfer) return false;
-  return Array.from(e.dataTransfer.types || []).includes('Files');
-}
 
-async function ingestDroppedFiles(dataTransfer) {
-  const { files, directories } = filesFromDataTransfer(dataTransfer);
-  let images = 0;
-  let attached = 0;
-  let skipped = directories;
-  let oversized = 0;
-  for (const file of files) {
-    const result = await addDroppedFile(file);
-    if (result === 'image') images += 1;
-    else if (result === 'file') attached += 1;
-    else if (result === 'large') oversized += 1;
-    else skipped += 1;
-  }
-  const added = images + attached;
-  if (added > 0) inputEl.focus();
-  const parts = [];
-  if (images) parts.push(`${images} 张图片`);
-  if (attached) parts.push(`${attached} 个文件`);
-  if (added > 0 && oversized > 0) {
-    setStatus(`已加入 ${parts.join('、')}，另有文件超过 20MB 未加入`, 'error');
-  } else if (added > 0) {
-    setStatus(`已加入 ${parts.join('、')}`, 'ok');
-  } else if (oversized > 0) {
-    setStatus('有文件超过 20MB，未加入', 'error');
-  } else if (skipped > 0) {
-    setStatus('这些内容不能作为附件加入', 'error');
-  }
-}
 
-function bindFileDrop(doc) {
-  if (!doc || doc.__qiziFileDropBound) return;
-  doc.__qiziFileDropBound = true;
-  let dragCounter = 0;
-  doc.addEventListener('dragenter', (e) => {
-    if (!isFileDrag(e)) return;
-    e.preventDefault();
-    dragCounter += 1;
-    doc.body.classList.add('drag-over');
-  });
-  doc.addEventListener('dragleave', (e) => {
-    if (!isFileDrag(e)) return;
-    e.preventDefault();
-    dragCounter -= 1;
-    if (dragCounter <= 0) {
-      dragCounter = 0;
-      doc.body.classList.remove('drag-over');
-    }
-  });
-  doc.addEventListener('dragover', (e) => {
-    if (!isFileDrag(e)) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'copy';
-  });
-  doc.addEventListener('drop', (e) => {
-    if (!isFileDrag(e)) return;
-    e.preventDefault();
-    dragCounter = 0;
-    doc.body.classList.remove('drag-over');
-    if (e.target?.closest?.('.composer-md')) return;
-    void ingestDroppedFiles(e.dataTransfer);
-  });
-}
 
-bindFileDrop(document);
 
-// ===== Cmd+V 黏贴剪贴板图片 =====
-inputEl.addEventListener('paste', async (e) => {
-  if (!e.clipboardData) return;
-  const items = Array.from(e.clipboardData.items || []);
-  const imageItems = items.filter((it) => {
-    if (it.kind !== 'file') return false;
-    const type = (it.type || '').toLowerCase();
-    return type && ALLOWED_IMAGE_MIMES.includes(type);
-  });
-  if (imageItems.length === 0) return; // 让默认行为接管（纯文字粘贴）
-  e.preventDefault();
-  let added = 0;
-  for (const item of imageItems) {
-    const file = item.getAsFile();
-    if (!file) continue;
-    const ok = await addPendingImage(file);
-    if (ok) added++;
-  }
-  if (added > 0) inputEl.focus();
-});
 
 if (window.qizi?.onAppSettings) {
   window.qizi.onAppSettings((snapshot) => {
@@ -9074,12 +8541,6 @@ if (attachPickerBtn) {
 }
 
 let attachItemActivatedAt = 0;
-function claimAttachItemActivate() {
-  const t = Date.now();
-  if (t - attachItemActivatedAt < 450) return false;
-  attachItemActivatedAt = t;
-  return true;
-}
 
 if (attachPopup) {
   attachPopup.addEventListener('mousedown', (e) => {
@@ -9181,64 +8642,6 @@ function onShellSurfaceKeydown(e) {
 }
 document.addEventListener('keydown', onShellSurfaceKeydown);
 
-if (multiselectCancelBtn) {
-  multiselectCancelBtn.addEventListener('click', exitMultiSelectMode);
-}
-if (meetingMultiselectCancelBtn) {
-  meetingMultiselectCancelBtn.addEventListener('click', exitMultiSelectMode);
-}
-if (multiselectExportBtn) {
-  multiselectExportBtn.addEventListener('click', (e) => {
-    if (!hasMultiSelectSelection() || multiselectExportBtn.disabled) {
-      e.preventDefault();
-      e.stopPropagation();
-      return;
-    }
-    void exportSelectedMessages();
-  });
-}
-if (meetingMultiselectExportBtn) {
-  meetingMultiselectExportBtn.addEventListener('click', (e) => {
-    if (!hasMultiSelectSelection() || meetingMultiselectExportBtn.disabled) {
-      e.preventDefault();
-      e.stopPropagation();
-      return;
-    }
-    void exportSelectedMessages();
-  });
-}
-if (multiselectSendBtn) {
-  multiselectSendBtn.addEventListener('click', (e) => {
-    if (!hasMultiSelectSelection() || multiselectSendBtn.disabled) {
-      e.preventDefault();
-      e.stopPropagation();
-      return;
-    }
-    void openForwardModalForSelection();
-  });
-}
-if (meetingMultiselectSendBtn) {
-  meetingMultiselectSendBtn.addEventListener('click', (e) => {
-    if (!hasMultiSelectSelection() || meetingMultiselectSendBtn.disabled) {
-      e.preventDefault();
-      e.stopPropagation();
-      return;
-    }
-    void openForwardModalForSelection();
-  });
-}
-
-if (forwardCancelBtn) {
-  forwardCancelBtn.addEventListener('click', closeForwardModal);
-}
-if (forwardSendBtn) {
-  forwardSendBtn.addEventListener('click', submitForward);
-}
-if (forwardModal) {
-  forwardModal.addEventListener('click', (e) => {
-    if (e.target === forwardModal) closeForwardModal();
-  });
-}
 window.addEventListener('resize', () => {
   if (forwardModal && !forwardModal.hidden) updateForwardPreviewEllipsis();
   positionEmojiPicker();
@@ -9247,900 +8650,57 @@ window.addEventListener('resize', () => {
 });
 
 /* ---------------- 设置 ---------------- */
-const SETTINGS_SOURCE_LABELS = {
-  shell: '当前使用本应用内保存的配置',
-  environment: '当前使用环境变量（优先级最高）',
-  unset: '尚未配置，请填写管理员提供的 WSS 地址与 Token',
-};
-
-function formatConnectionStatusMessage(kind, detail) {
-  if (kind === 'ok') {
-    return detail ? `连接成功：${detail}` : '连接成功';
-  }
-  if (kind === 'error') {
-    return detail || 'Gateway地址错误';
-  }
-  return '测试中…';
-}
-
-function syncSettingsTestStatusLayout() {
-  const cluster = settingsTestBtn?.closest('.settings-test-cluster');
-  const row = cluster?.parentElement;
-  if (!row || !cluster) return;
-  const gap = 10;
-  row.style.setProperty('--settings-test-btn-offset', `${cluster.offsetWidth + gap}px`);
-}
-
-function applyTokenlessSettingsUi(tokenless, snapshot) {
-  const on = tokenless === true;
-  if (settingsTokenlessInput) settingsTokenlessInput.checked = on;
-  if (settingsTokenField) settingsTokenField.classList.toggle('is-tokenless', on);
-  if (settingsTokenInput) settingsTokenInput.disabled = on;
-  if (settingsTokenToggle) settingsTokenToggle.disabled = on;
-  if (!settingsTokenNote) return;
-  if (on) {
-    settingsTokenNote.textContent = snapshot?.tokenSet
-      ? '已勾选无需 Token，连接时不会发送。已保存的 Token 仍保留，取消勾选后恢复使用。'
-      : '已勾选无需 Token，连接时不会发送 Token。';
-    return;
-  }
-  settingsTokenNote.textContent = snapshot?.tokenSet
-    ? 'Token 已保存。若要更换请输入新值；测试连接时留空则用已保存值。'
-    : '请向管理员索取 Gateway Token 后手动填写。';
-}
-
-function setSettingsStatus(text, kind, fullText) {
-  if (!settingsStatusEl) return;
-  if (!text) {
-    settingsStatusEl.hidden = true;
-    settingsStatusEl.textContent = '';
-    settingsStatusEl.title = '';
-    settingsStatusEl.className = 'settings-status';
-    return;
-  }
-  settingsStatusEl.hidden = false;
-  settingsStatusEl.textContent = text;
-  settingsStatusEl.title = fullText || text;
-  settingsStatusEl.className = `settings-status ${kind || ''}`.trim();
-}
-
-function setSttSettingsStatus(text, kind) {
-  if (!settingsSttStatusEl) return;
-  if (!text) {
-    settingsSttStatusEl.hidden = true;
-    settingsSttStatusEl.textContent = '';
-    settingsSttStatusEl.className = 'settings-status';
-    return;
-  }
-  settingsSttStatusEl.hidden = false;
-  settingsSttStatusEl.textContent = text;
-  settingsSttStatusEl.className = `settings-status ${kind || ''}`.trim();
-}
-
-function setSttRecordTestResult(outcome) {
-  if (!settingsSttRecordResultEl) return;
-  if (outcome === 'success') {
-    settingsSttRecordResultEl.hidden = false;
-    settingsSttRecordResultEl.textContent = '语音识别成功';
-    settingsSttRecordResultEl.className = 'settings-stt-record-result ok';
-    return;
-  }
-  if (outcome === 'failure') {
-    settingsSttRecordResultEl.hidden = false;
-    settingsSttRecordResultEl.textContent = '语音识别失败';
-    settingsSttRecordResultEl.className = 'settings-stt-record-result error';
-    return;
-  }
-  settingsSttRecordResultEl.hidden = true;
-  settingsSttRecordResultEl.textContent = '';
-  settingsSttRecordResultEl.className = 'settings-stt-record-result';
-}
-
-function updateSttUninstallFooterVisibility(ready) {
-  const show = ready === true && activeSettingsTab === 'stt';
-  if (settingsSttUninstallBarEl) settingsSttUninstallBarEl.hidden = !show;
-}
-
-function updateMicButtonState() {
-  if (!micBtn) return;
-  if (sttRecording && sttRecordingMode === 'composer') {
-    micBtn.disabled = false;
-    micBtn.classList.remove('is-disabled');
-    micBtn.classList.add('is-recording');
-    micBtn.title = '点击停止录音并转文字';
-    micBtn.setAttribute('aria-disabled', 'false');
-    return;
-  }
-  micBtn.classList.remove('is-recording');
-  micBtn.disabled = false;
-  if (sttReady) {
-    micBtn.classList.remove('is-disabled');
-    micBtn.title = '语音输入（点击开始，再点结束）';
-    micBtn.setAttribute('aria-disabled', 'false');
-  } else {
-    micBtn.classList.add('is-disabled');
-    micBtn.title = '请先在设置中安装语音识别';
-    micBtn.setAttribute('aria-disabled', 'true');
-  }
-}
-
-async function refreshSttUi() {
-  if (!window.qizi?.getSttStatus) return;
-  try {
-    const status = await window.qizi.getSttStatus();
-    sttReady = status?.ready === true;
-  } catch {
-    sttReady = false;
-  }
-  updateMicButtonState();
-  if (settingsModal && !settingsModal.hidden) {
-    await renderSttSettingsPanel();
-  }
-}
-
-async function renderSttSettingsPanel() {
-  if (!window.qizi?.getSttStatus) return;
-  const status = await window.qizi.getSttStatus();
-  sttReady = status?.ready === true;
-  updateMicButtonState();
-
-  if (settingsSttHintEl) {
-    settingsSttHintEl.textContent = status.supported
-      ? 'Apple Silicon Mac 本地识别，数据不上传云端。'
-      : '';
-  }
-
-  if (settingsSttUnsupportedEl) {
-    if (!status.supported) {
-      settingsSttUnsupportedEl.hidden = false;
-      settingsSttUnsupportedEl.textContent = status.message || '当前设备不支持语音识别。';
-    } else {
-      settingsSttUnsupportedEl.hidden = true;
-      settingsSttUnsupportedEl.textContent = '';
-    }
-  }
-
-  if (settingsSttInstallPanelEl) {
-    settingsSttInstallPanelEl.hidden = !status.supported || status.ready;
-  }
-  if (settingsSttReadyPanelEl) {
-    settingsSttReadyPanelEl.hidden = !status.ready;
-  }
-
-  if (settingsSttComponentsEl && Array.isArray(status.components)) {
-    settingsSttComponentsEl.innerHTML = status.components
-      .map((c) => `<li><strong>${escapeHtml(c.label)}</strong> — ${escapeHtml(c.sizeLabel)}</li>`)
-      .join('');
-  }
-  if (settingsSttTotalEl) {
-    settingsSttTotalEl.textContent = status.totalSizeLabel || '';
-  }
-  if (settingsSttInstallBtn) {
-    settingsSttInstallBtn.disabled = status.installing === true;
-  }
-  updateSttUninstallFooterVisibility(status.ready === true);
-}
-
-function blobToBase64(blob) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = reader.result;
-      if (typeof dataUrl !== 'string') {
-        reject(new Error('读取音频失败'));
-        return;
-      }
-      resolve(dataUrl.split(',')[1] || '');
-    };
-    reader.onerror = () => reject(reader.error || new Error('读取音频失败'));
-    reader.readAsDataURL(blob);
-  });
-}
-
-function pickAudioMimeType() {
-  const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
-  for (const mime of candidates) {
-    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(mime)) {
-      return mime;
-    }
-  }
-  return '';
-}
-
-function formatRecordTimer(sec) {
-  const s = Math.max(0, Math.floor(sec));
-  const mm = String(Math.floor(s / 60)).padStart(2, '0');
-  const ss = String(s % 60).padStart(2, '0');
-  return `${mm}:${ss}`;
-}
-
-function clearSttRecordTimer() {
-  if (sttRecordTimer) {
-    clearInterval(sttRecordTimer);
-    sttRecordTimer = null;
-  }
-}
-
-function stopSttWaveform() {
-  if (sttWaveformRaf) {
-    cancelAnimationFrame(sttWaveformRaf);
-    sttWaveformRaf = null;
-  }
-  if (sttAudioContext) {
-    sttAudioContext.close().catch(() => {});
-    sttAudioContext = null;
-  }
-  sttAnalyser = null;
-}
-
-function getSttWaveformSize() {
-  const wrap = sttRecordingWaveWrap || sttRecordingWaveCanvas?.parentElement;
-  const cssWidth = Math.max(160, Math.round(wrap?.clientWidth || 320));
-  const cssHeight = Math.max(40, Math.round(wrap?.clientHeight || 56));
-  return { cssWidth, cssHeight };
-}
-
-function startSttWaveform(stream) {
-  if (!sttRecordingWaveCanvas || !stream) return;
-  stopSttWaveform();
-
-  const canvas = sttRecordingWaveCanvas;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
-  const { cssWidth, cssHeight } = getSttWaveformSize();
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.round(cssWidth * dpr);
-  canvas.height = Math.round(cssHeight * dpr);
-  canvas.style.width = `${cssWidth}px`;
-  canvas.style.height = `${cssHeight}px`;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  if (!AudioCtx) return;
-
-  sttAudioContext = new AudioCtx();
-  if (sttAudioContext.state === 'suspended') {
-    sttAudioContext.resume().catch(() => {});
-  }
-  const source = sttAudioContext.createMediaStreamSource(stream);
-  sttAnalyser = sttAudioContext.createAnalyser();
-  sttAnalyser.fftSize = 2048;
-  sttAnalyser.smoothingTimeConstant = 0.72;
-  source.connect(sttAnalyser);
-
-  const bufferLength = sttAnalyser.fftSize;
-  const timeData = new Uint8Array(bufferLength);
-  const pointCount = STT_WAVEFORM_POINTS;
-  const sampleStep = Math.max(1, Math.floor(bufferLength / pointCount));
-  const bucketSamples = new Float32Array(pointCount);
-  const midY = cssHeight / 2;
-  let displayPeak = STT_WAVEFORM_PEAK_FLOOR;
-  let lastDrawAt = 0;
-
-  const draw = (now) => {
-    if (!sttAnalyser) return;
-    sttWaveformRaf = requestAnimationFrame(draw);
-    if (now - lastDrawAt < STT_WAVEFORM_DRAW_MS) return;
-    lastDrawAt = now;
-
-    sttAnalyser.getByteTimeDomainData(timeData);
-    ctx.clearRect(0, 0, cssWidth, cssHeight);
-
-    ctx.strokeStyle = 'rgba(0, 0, 0, 0.1)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, midY);
-    ctx.lineTo(cssWidth, midY);
-    ctx.stroke();
-
-    let sumSq = 0;
-    for (let i = 0; i < bufferLength; i += 1) {
-      const s = timeData[i] / 128 - 1;
-      sumSq += s * s;
-    }
-    const rms = Math.sqrt(sumSq / bufferLength);
-
-    ctx.strokeStyle = '#1976d2';
-    ctx.lineWidth = 2;
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(0, midY);
-
-    if (rms < STT_WAVEFORM_SILENCE_RMS) {
-      displayPeak = STT_WAVEFORM_PEAK_FLOOR;
-      ctx.lineTo(cssWidth, midY);
-      ctx.stroke();
-      return;
-    }
-
-    let framePeak = STT_WAVEFORM_PEAK_FLOOR;
-    for (let p = 0; p < pointCount; p += 1) {
-      const start = p * sampleStep;
-      const end = Math.min(start + sampleStep, bufferLength);
-      let pick = 0;
-      for (let i = start; i < end; i += 1) {
-        const s = timeData[i] / 128 - 1;
-        if (Math.abs(s) >= Math.abs(pick)) pick = s;
-      }
-      bucketSamples[p] = pick;
-      framePeak = Math.max(framePeak, Math.abs(pick));
-    }
-    displayPeak = Math.max(framePeak, displayPeak * STT_WAVEFORM_PEAK_DECAY);
-    const gain = (cssHeight * STT_WAVEFORM_AMP) / (2 * Math.max(displayPeak, STT_WAVEFORM_PEAK_FLOOR));
-
-    const gap = cssWidth / (pointCount - 1);
-    for (let p = 0; p < pointCount; p += 1) {
-      const x = p * gap;
-      const y = midY + bucketSamples[p] * gain;
-      if (p === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-  };
-
-  draw(0);
-}
-
-function showSttRecordingOverlay(mode) {
-  if (!sttRecordingOverlay) return;
-  const isModal = mode === 'test';
-  sttRecordingOverlay.classList.toggle('is-modal', isModal);
-  sttRecordingOverlay.hidden = false;
-  if (composerInputWrapEl) {
-    composerInputWrapEl.hidden = !isModal && mode === 'composer';
-  }
-  requestAnimationFrame(() => startSttWaveform(sttMediaStream));
-}
-
-function hideSttRecordingOverlay() {
-  stopSttWaveform();
-  if (sttRecordingOverlay) {
-    sttRecordingOverlay.hidden = true;
-    sttRecordingOverlay.classList.remove('is-modal');
-  }
-  if (composerInputWrapEl) composerInputWrapEl.hidden = false;
-}
-
-function updateSttRecordTimerDisplay() {
-  const elapsed = (Date.now() - sttRecordStartedAt) / 1000;
-  if (settingsSttTimerEl && sttRecordingMode === 'test') {
-    settingsSttTimerEl.textContent = formatRecordTimer(elapsed);
-  }
-  if (elapsed >= sttRecordMaxSec) {
-    stopSttRecording();
-  }
-}
-
-async function stopSttMedia() {
-  if (sttMediaRecorder && sttMediaRecorder.state !== 'inactive') {
-    try {
-      sttMediaRecorder.stop();
-    } catch {
-      // ignore
-    }
-  }
-  if (sttMediaStream) {
-    sttMediaStream.getTracks().forEach((t) => t.stop());
-    sttMediaStream = null;
-  }
-}
-
-async function startSttRecording(mode) {
-  if (sttRecording || !sttReady) return;
-  if (!navigator.mediaDevices?.getUserMedia) {
-    setStatus('当前环境无法访问麦克风', 'error');
-    return;
-  }
-  try {
-    sttMediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  } catch (err) {
-    const msg = err?.name === 'NotAllowedError'
-      ? '未授予麦克风权限，请在系统设置中允许 QiziShell 使用麦克风'
-      : (err.message || '无法打开麦克风');
-    if (mode === 'test') setSttRecordTestResult('failure');
-    else setStatus(msg, 'error');
-    return;
-  }
-
-  sttAudioChunks = [];
-  const mimeType = pickAudioMimeType();
-  sttMediaRecorder = mimeType
-    ? new MediaRecorder(sttMediaStream, { mimeType })
-    : new MediaRecorder(sttMediaStream);
-  sttMediaRecorder.ondataavailable = (e) => {
-    if (e.data?.size > 0) sttAudioChunks.push(e.data);
-  };
-  sttMediaRecorder.onstop = () => {
-    if (mode === 'composer' && !sttRecordingDiscard) {
-      showComposerSttPending(true);
-    } else if (mode === 'test' && !sttRecordingDiscard) {
-      showSettingsSttTestPending(true);
-    }
-    finalizeSttRecording(mode, sttMediaRecorder.mimeType || mimeType || 'webm');
-  };
-  sttMediaRecorder.start(250);
-  sttRecording = true;
-  sttRecordingMode = mode;
-  sttRecordStartedAt = Date.now();
-  sttRecordMaxSec = mode === 'test' ? 30 : 300;
-  clearSttRecordTimer();
-  sttRecordTimer = setInterval(updateSttRecordTimerDisplay, 200);
-
-  showSttRecordingOverlay(mode);
-
-  if (mode === 'test') {
-    if (settingsSttRecordBtn) settingsSttRecordBtn.disabled = true;
-    if (settingsSttResultEl) settingsSttResultEl.value = '';
-    if (settingsSttTimerEl) settingsSttTimerEl.textContent = '00:00';
-    setSttRecordTestResult('');
-    setSttSettingsStatus('', '');
-  } else {
-    setStatus('', '');
-  }
-  updateMicButtonState();
-}
-
-function stopSttRecording() {
-  if (!sttRecording) return;
-  clearSttRecordTimer();
-  sttRecording = false;
-  hideSttRecordingOverlay();
-  if (settingsSttRecordBtn) {
-    settingsSttRecordBtn.disabled = false;
-    settingsSttRecordBtn.textContent = '开始录音';
-  }
-  if (sttMediaRecorder && sttMediaRecorder.state !== 'inactive') {
-    sttMediaRecorder.stop();
-  } else {
-    stopSttMedia();
-    sttRecordingMode = null;
-    sttRecordingDiscard = false;
-    updateMicButtonState();
-  }
-}
-
-function cancelSttRecording() {
-  if (!sttRecording) return;
-  sttRecordingDiscard = true;
-  stopSttRecording();
-}
-
-function showComposerSttPending(active) {
-  if (!inputEl) return;
-  sttComposerPendingActive = active;
-  if (composerInputWrapEl) composerInputWrapEl.hidden = false;
-  if (active) {
-    inputEl.value = '';
-    inputEl.disabled = true;
-    inputEl.placeholder = STT_RECOGNIZING_HINT;
-    inputEl.classList.add('is-stt-pending');
-  } else {
-    inputEl.disabled = false;
-    inputEl.placeholder = COMPOSER_INPUT_PLACEHOLDER;
-    inputEl.classList.remove('is-stt-pending');
-  }
-  updateComposerSendBtn();
-}
-
-function showSettingsSttTestPending(active) {
-  if (!settingsSttResultEl) return;
-  if (active) {
-    settingsSttResultEl.value = '';
-    settingsSttResultEl.placeholder = STT_RECOGNIZING_HINT;
-    settingsSttResultEl.classList.add('is-stt-pending');
-  } else {
-    settingsSttResultEl.placeholder = SETTINGS_STT_RESULT_PLACEHOLDER;
-    settingsSttResultEl.classList.remove('is-stt-pending');
-  }
-}
-
-async function finalizeSttRecording(mode, mimeType) {
-  const discard = sttRecordingDiscard;
-  sttRecordingDiscard = false;
-  const chunks = discard ? [] : sttAudioChunks;
-  sttAudioChunks = [];
-  await stopSttMedia();
-  sttMediaRecorder = null;
-  sttRecordingMode = null;
-  updateMicButtonState();
-
-  if (discard) {
-    if (mode === 'test') {
-      showSettingsSttTestPending(false);
-      setSttSettingsStatus('', '');
-    } else showComposerSttPending(false);
-    return;
-  }
-
-  if (!chunks.length) {
-    if (mode === 'test') {
-      showSettingsSttTestPending(false);
-      setSttRecordTestResult('failure');
-    } else showComposerSttPending(false);
-    return;
-  }
-
-  const blob = new Blob(chunks, { type: mimeType || 'audio/webm' });
-  const ext = (mimeType || '').includes('mp4') ? 'mp4' : 'webm';
-
-  if (mode === 'test') {
-    showSettingsSttTestPending(true);
-    if (settingsSttRecordBtn) settingsSttRecordBtn.disabled = true;
-  } else if (micBtn) {
-    micBtn.disabled = true;
-  }
-
-  try {
-    const data = await blobToBase64(blob);
-    const result = await window.qizi.transcribeStt({ data, ext });
-    if (!result?.ok) {
-      const err = result?.error || '识别失败';
-      if (mode === 'test') {
-        showSettingsSttTestPending(false);
-        setSttRecordTestResult('failure');
-      } else {
-        showComposerSttPending(false);
-        setStatus(err, 'error');
-      }
-      return;
-    }
-    const text = String(result.text || '').trim();
-    if (mode === 'test') {
-      showSettingsSttTestPending(false);
-      if (settingsSttResultEl) settingsSttResultEl.value = text;
-      setSttRecordTestResult(text ? 'success' : 'failure');
-    } else if (text) {
-      showComposerSttPending(false);
-      insertTextAtInputCursor(text);
-    } else {
-      showComposerSttPending(false);
-      setStatus('未识别到文字', 'error');
-    }
-  } catch (err) {
-    const errText = err.message || '识别失败';
-    if (mode === 'test') {
-      showSettingsSttTestPending(false);
-      setSttRecordTestResult('failure');
-    } else {
-      showComposerSttPending(false);
-      setStatus(errText, 'error');
-    }
-  } finally {
-    if (settingsSttRecordBtn) settingsSttRecordBtn.disabled = false;
-    if (sttComposerPendingActive) showComposerSttPending(false);
-    if (settingsSttResultEl?.classList.contains('is-stt-pending')) {
-      showSettingsSttTestPending(false);
-    }
-    updateMicButtonState();
-  }
-}
-
-function insertTextAtInputCursor(text) {
-  if (!inputEl || !text) return;
-  const start = inputEl.selectionStart ?? inputEl.value.length;
-  const end = inputEl.selectionEnd ?? start;
-  const before = inputEl.value.slice(0, start);
-  const after = inputEl.value.slice(end);
-  const spacer = before && !before.endsWith(' ') && !before.endsWith('\n') ? ' ' : '';
-  inputEl.value = before + spacer + text + after;
-  const pos = (before + spacer + text).length;
-  inputEl.setSelectionRange(pos, pos);
-  inputEl.focus();
-  inputEl.dispatchEvent(new Event('input', { bubbles: true }));
-  updateComposerSendBtn();
-}
-
-async function installSttFromSettings() {
-  if (!window.qizi?.installStt) return;
-  if (settingsSttInstallBtn) settingsSttInstallBtn.disabled = true;
-  if (settingsSttProgressEl) settingsSttProgressEl.hidden = false;
-  if (settingsSttProgressFillEl) settingsSttProgressFillEl.style.width = '0%';
-  setSttSettingsStatus('准备安装…', 'pending');
-
-  const result = await window.qizi.installStt();
-  if (result?.ok) {
-    setSttSettingsStatus('安装完成', 'ok');
-    if (settingsSttProgressFillEl) settingsSttProgressFillEl.style.width = '100%';
-    await refreshSttUi();
-  } else {
-    if (result?.needsPython) {
-      setSttSettingsStatus(
-        `${result.error || '未检测到 Python 3'} 安装完成后点击「安装语音识别」重试。`,
-        'error',
-      );
-    } else {
-      setSttSettingsStatus(result?.error || '安装失败', 'error');
-    }
-    if (settingsSttInstallBtn) settingsSttInstallBtn.disabled = false;
-  }
-}
-
-async function uninstallSttFromSettings() {
-  if (!window.qizi?.uninstallStt) return;
-  if (!window.confirm('确定卸载语音识别？将删除已下载的模型与依赖，主界面麦克风将不可用。')) return;
-  if (sttRecording) stopSttRecording();
-  setSttSettingsStatus('正在卸载…', 'pending');
-  if (settingsSttUninstallBtn) settingsSttUninstallBtn.disabled = true;
-  const result = await window.qizi.uninstallStt();
-  if (result?.ok) {
-    sttReady = false;
-    setSttSettingsStatus('已卸载', 'ok');
-    if (settingsSttProgressEl) settingsSttProgressEl.hidden = true;
-    await refreshSttUi();
-  } else {
-    setSttSettingsStatus(result?.error || '卸载失败', 'error');
-  }
-  if (settingsSttUninstallBtn) settingsSttUninstallBtn.disabled = false;
-}
-
-function parseSendShortcut(value) {
-  const parts = String(value || 'Enter').split('+').map((part) => part.trim()).filter(Boolean);
-  const key = parts[parts.length - 1] || 'Enter';
-  const mods = new Set(parts.slice(0, -1));
-  return {
-    key: key.toLowerCase() === 'enter' ? 'Enter' : key,
-    meta: mods.has('Meta'),
-    ctrl: mods.has('Ctrl'),
-    alt: mods.has('Alt'),
-    shift: mods.has('Shift'),
-  };
-}
-
-function formatSendShortcut(value) {
-  const spec = parseSendShortcut(value);
-  const mods = [];
-  if (spec.meta) mods.push('⌘');
-  if (spec.ctrl) mods.push('Ctrl');
-  if (spec.alt) mods.push('⌥');
-  if (spec.shift) mods.push('Shift');
-  const key = spec.key === 'Enter' ? '回车' : spec.key;
-  return [...mods, key].join(' + ');
-}
-
-function applySendShortcut(value) {
-  const spec = parseSendShortcut(value);
-  const mods = [];
-  if (spec.meta) mods.push('Meta');
-  if (spec.ctrl) mods.push('Ctrl');
-  if (spec.alt) mods.push('Alt');
-  if (spec.shift) mods.push('Shift');
-  sendShortcut = [...mods, spec.key].join('+');
-}
-
-function sendShortcutFromEvent(event) {
-  let key = '';
-  if (event.key === 'Enter' || event.code === 'Enter' || event.code === 'NumpadEnter') key = 'Enter';
-  else if (/^Key[A-Z]$/.test(event.code)) key = event.code.slice(3);
-  else if (/^Digit[0-9]$/.test(event.code)) key = event.code.slice(5);
-  else if (/^F([1-9]|1[0-2])$/.test(event.key)) key = event.key;
-  else return null;
-  if (key !== 'Enter' && !event.metaKey && !event.ctrlKey && !event.altKey) return null;
-  const mods = [];
-  if (event.metaKey) mods.push('Meta');
-  if (event.ctrlKey) mods.push('Ctrl');
-  if (event.altKey) mods.push('Alt');
-  if (event.shiftKey) mods.push('Shift');
-  return [...mods, key].join('+');
-}
-
-function isComposerSendShortcut(event) {
-  if (!event || event.isComposing || event.keyCode === 229 || event.repeat) return false;
-  const spec = parseSendShortcut(sendShortcut);
-  if (Boolean(event.metaKey) !== spec.meta) return false;
-  if (Boolean(event.ctrlKey) !== spec.ctrl) return false;
-  if (Boolean(event.altKey) !== spec.alt) return false;
-  if (Boolean(event.shiftKey) !== spec.shift) return false;
-  if (spec.key === 'Enter') {
-    return event.key === 'Enter' || event.code === 'Enter' || event.code === 'NumpadEnter';
-  }
-  if (/^[A-Z]$/.test(spec.key)) return event.code === `Key${spec.key}`;
-  if (/^[0-9]$/.test(spec.key)) return event.code === `Digit${spec.key}` || event.code === `Numpad${spec.key}`;
-  return event.key === spec.key;
-}
-
-function paintSendShortcutButton() {
-  if (!settingsSendShortcutBtn) return;
-  settingsSendShortcutBtn.textContent = sendShortcutCapturing ? '请按下快捷键' : formatSendShortcut(draftSendShortcut);
-  settingsSendShortcutBtn.classList.toggle('is-capturing', sendShortcutCapturing);
-}
-
-function stopSendShortcutCapture() {
-  sendShortcutCapturing = false;
-  paintSendShortcutButton();
-  if (settingsSendShortcutNote) settingsSendShortcutNote.textContent = SEND_SHORTCUT_NOTE;
-}
-
-function onSendShortcutCaptureKey(event) {
-  if (!sendShortcutCapturing) return;
-  if (!settingsModal || settingsModal.hidden) {
-    stopSendShortcutCapture();
-    return;
-  }
-  event.preventDefault();
-  event.stopPropagation();
-  if (event.key === 'Escape') {
-    stopSendShortcutCapture();
-    return;
-  }
-  if (event.key === 'Shift' || event.key === 'Control' || event.key === 'Alt' || event.key === 'Meta') return;
-  const next = sendShortcutFromEvent(event);
-  if (!next) {
-    if (settingsSendShortcutNote) {
-      settingsSendShortcutNote.textContent = '请带上 Ctrl、⌘ 或 ⌥';
-    }
-    return;
-  }
-  draftSendShortcut = next;
-  stopSendShortcutCapture();
-}
-
-function switchSettingsTab(tabId) {
-  const next = tabId === 'stt' || tabId === 'app' ? tabId : 'gateway';
-  if (next !== 'stt' && sttRecording && sttRecordingMode === 'test') {
-    stopSttRecording();
-  }
-  if (next !== 'app') stopSendShortcutCapture();
-  activeSettingsTab = next;
-
-  const tabs = [
-    { id: 'gateway', btn: settingsTabGatewayBtn, panel: settingsPanelGatewayEl },
-    { id: 'app', btn: settingsTabAppBtn, panel: settingsPanelAppEl },
-    { id: 'stt', btn: settingsTabSttBtn, panel: settingsPanelSttEl },
-  ];
-  tabs.forEach(({ id, btn, panel }) => {
-    const active = id === next;
-    if (btn) {
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    }
-    if (panel) {
-      panel.classList.toggle('is-active', active);
-      panel.hidden = !active;
-    }
-  });
-
-  if (next === 'gateway') {
-    requestAnimationFrame(syncSettingsTestStatusLayout);
-  }
-  updateSttUninstallFooterVisibility(sttReady);
-}
-
-async function populateSettingsForm() {
-  if (!window.qizi?.getSettings) return;
-  const snapshot = await window.qizi.getSettings();
-  settingsFormSnapshot = snapshot;
-  if (settingsWsUrlInput) settingsWsUrlInput.value = snapshot.wsUrl || '';
-  if (settingsTokenInput) {
-    settingsTokenInput.value = '';
-    settingsTokenInput.placeholder = snapshot.tokenSet ? '已保存，留空表示不修改' : 'Gateway 认证 Token';
-  }
-  applyTokenlessSettingsUi(snapshot.tokenless === true, snapshot);
-  if (settingsWsUrlInput && !settingsWsUrlInput.value) {
-    settingsWsUrlInput.placeholder = '向管理员索取，如 wss://host:18789 或 ws://host:18789';
-  }
-  if (settingsSourceHint) {
-    const sourceLabel = SETTINGS_SOURCE_LABELS[snapshot.source] || SETTINGS_SOURCE_LABELS.unset;
-    settingsSourceHint.textContent = snapshot.envOverrides
-      ? `${sourceLabel}（检测到环境变量覆盖）`
-      : sourceLabel;
-  }
-  if (settingsLaunchAtLogin) settingsLaunchAtLogin.checked = snapshot.launchAtLogin === true;
-  if (settingsShowMainOnLaunch) settingsShowMainOnLaunch.checked = snapshot.showMainOnLaunch !== false;
-  if (settingsConciseMessages) settingsConciseMessages.checked = snapshot.conciseMessages !== false;
-  conciseMessages = snapshot.conciseMessages !== false;
-  applyAutoHandoffSettings(snapshot);
-  applyMessageSoundSettings(snapshot);
-  applySendShortcut(snapshot?.sendShortcut);
-  draftSendShortcut = sendShortcut;
-  stopSendShortcutCapture();
-  if (settingsMessageSound) settingsMessageSound.checked = messageSoundEnabled;
-  if (settingsMessageSoundSelect) settingsMessageSoundSelect.value = messageSoundId;
-  syncMessageSoundSelectEnabled();
-  setSettingsStatus('', '');
-  await renderSttSettingsPanel();
-}
-
-async function openSettingsModal() {
-  if (!settingsModal) return;
-  hideAgentPopup();
-  hideModelPopup();
-  switchSettingsTab('gateway');
-  await populateSettingsForm();
-  settingsModal.hidden = false;
-  requestAnimationFrame(syncSettingsTestStatusLayout);
-}
-
-function clearSttSettingsSession() {
-  showSettingsSttTestPending(false);
-  setSttRecordTestResult('');
-  if (settingsSttResultEl) settingsSttResultEl.value = '';
-  if (settingsSttTimerEl) settingsSttTimerEl.textContent = '00:00';
-  setSttSettingsStatus('', '');
-}
-
-function closeSettingsModal() {
-  if (!settingsModal) return;
-  stopSendShortcutCapture();
-  stopMessageSoundPreview();
-  if (sttRecording && sttRecordingMode === 'test') stopSttRecording();
-  clearSttSettingsSession();
-  settingsModal.hidden = true;
-  setSettingsStatus('', '');
-  if (settingsTokenInput) {
-    settingsTokenInput.type = 'password';
-    if (settingsTokenToggle) settingsTokenToggle.textContent = '显示';
-  }
-}
-
-async function saveSettingsFromForm() {
-  if (!window.qizi?.saveSettings) return;
-  setSettingsStatus('正在保存…', 'pending');
-  if (settingsSaveBtn) settingsSaveBtn.disabled = true;
-  try {
-    const result = await window.qizi.saveSettings({
-      wsUrl: settingsWsUrlInput?.value || '',
-      token: settingsTokenInput?.value || '',
-      tokenless: settingsTokenlessInput?.checked === true,
-      launchAtLogin: settingsLaunchAtLogin?.checked === true,
-      showMainOnLaunch: settingsShowMainOnLaunch?.checked !== false,
-      conciseMessages: settingsConciseMessages?.checked !== false,
-      autoHandoffEnabled: settingsAutoHandoff?.checked !== false,
-      messageSoundEnabled: settingsMessageSound?.checked === true,
-      messageSoundId: settingsMessageSoundSelect?.value || MESSAGE_SOUNDS[0].id,
-      sendShortcut: draftSendShortcut,
-    });
-    if (!result?.ok) {
-      setSettingsStatus(result?.error || '保存失败', 'error');
-      return;
-    }
-    applyMessageSoundSettings(result.snapshot);
-    applySendShortcut(result.snapshot?.sendShortcut);
-    conciseMessages = result.snapshot?.conciseMessages !== false;
-    applyAutoHandoffSettings(result.snapshot);
-    closeSettingsModal();
-    lastSyncedHistorySignature = '';
-    await checkConnection();
-    if (window.qizi.pokeHistoryWindow) {
-      try { await window.qizi.pokeHistoryWindow(); } catch { /* history window may be closed */ }
-    }
-  } catch (err) {
-    setSettingsStatus(err?.message || '保存失败', 'error');
-  } finally {
-    if (settingsSaveBtn) settingsSaveBtn.disabled = false;
-  }
-}
-
-async function testSettingsConnection() {
-  if (!window.qizi?.testGatewaySettings) return;
-  setSettingsStatus('测试中…', 'pending');
-  if (settingsTestBtn) settingsTestBtn.disabled = true;
-  try {
-    const tokenless = settingsTokenlessInput?.checked === true;
-    const result = await window.qizi.testGatewaySettings({
-      wsUrl: settingsWsUrlInput?.value || '',
-      token: tokenless ? '' : (settingsTokenInput?.value || ''),
-      tokenless,
-    });
-    if (result?.ok) {
-      const full = `连接成功：${result.wsUrl || settingsWsUrlInput?.value || ''}`;
-      setSettingsStatus(
-        formatConnectionStatusMessage('ok', result.wsUrl || settingsWsUrlInput?.value || ''),
-        'ok',
-        full,
-      );
-    } else {
-      const errText = result?.error || 'Gateway地址错误';
-      setSettingsStatus(errText, 'error', errText);
-    }
-  } catch (err) {
-    const errText = 'Gateway地址错误';
-    setSettingsStatus(errText, 'error', errText);
-  } finally {
-    if (settingsTestBtn) settingsTestBtn.disabled = false;
-  }
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+let sttInsertRange = null;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 let channelPopupCatalog = null;
 let channelPickerLabelEpoch = 0;
@@ -10348,8 +8908,9 @@ function beginShellSessionView(nextSessionKey) {
   clearPendingOutbound();
   if (currentSessionKey) {
     syncMemoryToArchive(currentSessionKey);
-    liveSessionSnapshots.set(currentSessionKey, messages);
+    rememberLiveSessionSnapshot(currentSessionKey, messages);
   }
+  void ensureMessageArchiveLoaded(nextSessionKey);
   chatScopeEpoch += 1;
   resetChatTimeline();
   pendingImages = [];
@@ -10560,113 +9121,6 @@ if (appMenuPopup) {
     void handleAppMenuAction(item.dataset.action);
   });
 }
-if (settingsCloseBtn) settingsCloseBtn.addEventListener('click', closeSettingsModal);
-if (settingsCancelBtn) settingsCancelBtn.addEventListener('click', closeSettingsModal);
-if (settingsSaveBtn) settingsSaveBtn.addEventListener('click', saveSettingsFromForm);
-if (settingsTestBtn) settingsTestBtn.addEventListener('click', testSettingsConnection);
-if (settingsTabGatewayBtn) {
-  settingsTabGatewayBtn.addEventListener('click', () => switchSettingsTab('gateway'));
-}
-if (settingsTabAppBtn) {
-  settingsTabAppBtn.addEventListener('click', () => switchSettingsTab('app'));
-}
-if (settingsTabSttBtn) {
-  settingsTabSttBtn.addEventListener('click', () => switchSettingsTab('stt'));
-}
-if (settingsSendShortcutBtn) {
-  settingsSendShortcutBtn.addEventListener('click', () => {
-    sendShortcutCapturing = true;
-    paintSendShortcutButton();
-  });
-}
-if (settingsSendShortcutResetBtn) {
-  settingsSendShortcutResetBtn.addEventListener('click', () => {
-    draftSendShortcut = 'Enter';
-    stopSendShortcutCapture();
-  });
-}
-document.addEventListener('keydown', onSendShortcutCaptureKey, true);
-window.addEventListener('resize', syncSettingsTestStatusLayout);
-if (settingsTokenlessInput) {
-  settingsTokenlessInput.addEventListener('change', () => {
-    applyTokenlessSettingsUi(settingsTokenlessInput.checked, settingsFormSnapshot);
-  });
-}
-if (settingsTokenToggle && settingsTokenInput) {
-  settingsTokenToggle.addEventListener('click', () => {
-    const show = settingsTokenInput.type === 'password';
-    settingsTokenInput.type = show ? 'text' : 'password';
-    settingsTokenToggle.textContent = show ? '隐藏' : '显示';
-  });
-}
-if (settingsModal) {
-  settingsModal.addEventListener('click', (e) => {
-    e.stopPropagation();
-  });
-  const settingsPanel = settingsModal.querySelector('.settings-panel');
-  if (settingsPanel) {
-    settingsPanel.addEventListener('click', (e) => {
-      e.stopPropagation();
-    });
-  }
-}
-if (window.qizi?.onOpenSettings) {
-  window.qizi.onOpenSettings(() => {
-    openSettingsModal();
-  });
-}
-
-if (window.qizi?.onAuxModalDim) {
-  window.qizi.onAuxModalDim(({ active } = {}) => {
-    if (!auxModalDimEl) return;
-    const on = Boolean(active);
-    auxModalDimEl.hidden = !on;
-    auxModalDimEl.setAttribute('aria-hidden', on ? 'false' : 'true');
-  });
-}
-
-if (window.qizi?.onSttProgress) {
-  window.qizi.onSttProgress((payload) => {
-    if (settingsSttProgressTextEl) {
-      settingsSttProgressTextEl.textContent = payload?.message || '';
-    }
-    if (settingsSttProgressFillEl && typeof payload?.percent === 'number') {
-      settingsSttProgressFillEl.style.width = `${Math.max(0, Math.min(100, payload.percent))}%`;
-    }
-    if (payload?.message) {
-      setSttSettingsStatus(payload.message, 'pending');
-    }
-  });
-}
-
-if (settingsSttInstallBtn) {
-  settingsSttInstallBtn.addEventListener('click', installSttFromSettings);
-}
-if (settingsSttUninstallBtn) {
-  settingsSttUninstallBtn.addEventListener('click', uninstallSttFromSettings);
-}
-if (settingsSttRecordBtn) {
-  settingsSttRecordBtn.addEventListener('click', () => {
-    if (!sttRecording) startSttRecording('test');
-  });
-}
-if (sttRecordingStopBtn) {
-  sttRecordingStopBtn.addEventListener('click', () => stopSttRecording());
-}
-if (sttRecordingCancelBtn) {
-  sttRecordingCancelBtn.addEventListener('click', () => cancelSttRecording());
-}
-if (micBtn) {
-  micBtn.addEventListener('click', () => {
-    if (!claimAttachItemActivate()) return;
-    if (!sttReady) {
-      setStatus('请先在设置中安装语音识别', 'pending');
-      return;
-    }
-    if (sttRecording && sttRecordingMode === 'composer') stopSttRecording();
-    else if (!sttRecording) startSttRecording('composer');
-  });
-}
 
 /* ---------------- 图片点图放大（事件委托：你不发的图和我将来发的图都支持） ---------------- */
 const imgModal = document.getElementById('img-modal');
@@ -10771,7 +9225,6 @@ window.addEventListener('qizi-meeting-exited', () => {
   syncDetachedComposerSuppressed();
 });
 
-window.qiziDeliverCopyEditPrompt = deliverCopyEditPrompt;
 bindDraftCapsule();
 
 window.QiziShellText = {

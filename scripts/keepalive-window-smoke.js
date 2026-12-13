@@ -68,7 +68,7 @@ async function main() {
   const site = await startFakeSite();
   const base = `http://127.0.0.1:${port}`;
   const server = spawn('node', [path.join(__dirname, '..', 'keepalive-server', 'server.js'),
-    '--port', String(port), '--host', '127.0.0.1', '--data-dir', path.join(workDir, 'server')], { stdio: 'ignore' });
+    '--port', String(port), '--host', '127.0.0.1', '--data-dir', path.join(workDir, 'server'), '--no-launcher'], { stdio: 'ignore' });
   const api = async (method, pathname, body) => {
     const res = await fetch(`${base}${pathname}`, {
       method,

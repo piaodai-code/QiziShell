@@ -42,8 +42,8 @@
         <span class="composer-handoff-dot" aria-hidden="true"></span>
         <span class="composer-handoff-text" id="composer-handoff-text"></span>
         <div class="composer-handoff-actions">
-          <button type="button" class="composer-handoff-btn composer-handoff-btn-primary" id="handoff-now-btn">立即</button>
-          <button type="button" class="composer-handoff-btn" id="handoff-cancel-btn">取消</button>
+          <button type="button" class="composer-handoff-btn composer-handoff-btn-primary" id="handoff-now-btn">立即交接</button>
+          <button type="button" class="composer-handoff-btn" id="handoff-cancel-btn">忽略</button>
         </div>
       </div>
       <div class="hermes-activity" id="hermes-activity" hidden>
@@ -106,13 +106,28 @@
           <button type="button" class="multiselect-btn" id="multiselect-export-btn" disabled>保存</button>
         </div>
       </div>
-      <div class="composer-input-wrap">
+      <div class="composer-input-wrap" id="composer-input-wrap">
         <div class="composer-pending" id="composer-pending" hidden></div>
         <div class="composer-quote" id="composer-quote" hidden>
           <button type="button" class="composer-quote-remove" id="composer-quote-remove" title="移除引用" aria-label="移除引用">×</button>
           <span class="composer-quote-text" id="composer-quote-text"></span>
         </div>
         <textarea id="input" placeholder="Message" rows="1"></textarea>
+        <div class="composer-stt-bar" id="composer-stt-bar" hidden>
+          <canvas class="composer-stt-wave" id="composer-stt-wave" aria-hidden="true"></canvas>
+          <span class="composer-stt-timer" id="composer-stt-timer">0:00</span>
+          <button type="button" class="composer-stt-icon-btn" id="composer-stt-cancel" title="取消" aria-label="取消语音输入">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <button type="button" class="composer-stt-icon-btn" id="composer-stt-stop" title="停止并转文字" aria-label="停止语音输入">
+            <span class="composer-stt-stop-mark" aria-hidden="true"></span>
+          </button>
+        </div>
+        <button type="button" class="composer-mic-btn icon-btn-mic is-disabled" id="mic-btn" title="语音输入（请先在设置中安装语音识别）" aria-label="语音输入" aria-disabled="true">
+          <img src="assets/icons/mic.png" alt="" aria-hidden="true">
+        </button>
         <button type="button" class="composer-send-btn" id="send-btn" title="Send" aria-label="Send" disabled>
           <svg class="composer-send-icon composer-send-icon-send" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
             <path fill="currentColor" d="M8 3.25 3.75 11.75h8.5L8 3.25Z"/>

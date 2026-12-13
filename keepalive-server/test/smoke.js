@@ -161,8 +161,10 @@ async function checkNotifyChannel() {
 
     store.updateNotify({ hermes_url: hermes.url, username: 'admin', password: 'secret' });
     const notifier = new Notifier(() => store.notify, log);
+    hermes.interruptNext();
     await notifier.send('hello');
-    check(hermes.prompts.length === 1 && hermes.prompts[0] === 'hello', 'a configured notifier delivers to local Hermes');
+    check(hermes.prompts.length === 2 && hermes.prompts.every((prompt) => prompt === 'hello'),
+      'an interrupted alert is sent again into the same session');
     check(notifier.status().reachable === true && notifier.status().last_error === '' && notifier.status().last_tried_at > 0,
       'a successful send marks the channel healthy', notifier.status());
 
@@ -174,7 +176,7 @@ async function checkNotifyChannel() {
     } catch {
       failed = true;
     }
-    check(failed && hermes.prompts.length === 1, 'a bad password does not deliver');
+    check(failed && hermes.prompts.length === 2, 'a bad password does not deliver');
     check(lines.some((line) => line.startsWith(`notify failed url=${hermes.url}`) && line.includes('error=Invalid account or password')),
       'a failed send is logged with the url and the error', lines);
     check(notifier.status().reachable === false && notifier.status().last_error === 'Invalid account or password',
@@ -187,7 +189,7 @@ async function checkNotifyChannel() {
       cdp_port: await freePort(),
     }), { store, notifier, log, changed: () => {} });
     await runtime.sendNotice('logged_out');
-    check(runtime.notice.state === 'sent' && hermes.prompts.length === 2, 'a logout notice is sent through local Hermes', runtime.notice);
+    check(runtime.notice.state === 'sent' && hermes.prompts.length === 3, 'a logout notice is sent through local Hermes', runtime.notice);
   } finally {
     hermes.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -195,6 +197,9 @@ async function checkNotifyChannel() {
 }
 
 async function main() {
+  const launcherPath = path.join(__dirname, '..', '保活.app', 'Contents', 'MacOS', 'launcher');
+  const launcherBackup = fs.existsSync(launcherPath) ? fs.readFileSync(launcherPath) : null;
+  try {
   await checkRuntimeRules();
   await checkNotifyChannel();
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qizi-keepalive-smoke-'));
@@ -208,7 +213,7 @@ async function main() {
 
   const startServer = async () => {
     server = spawn(process.execPath, [path.join(__dirname, '..', 'server.js'),
-      '--port', String(port), '--host', '127.0.0.1', '--data-dir', dataDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+      '--port', String(port), '--host', '127.0.0.1', '--data-dir', dataDir, '--no-launcher'], { stdio: ['ignore', 'pipe', 'pipe'] });
     server.stdout.on('data', (chunk) => { serverLog += chunk; });
     server.stderr.on('data', (chunk) => { serverLog += chunk; });
     await waitUntil(async () => fetch(`${base}/api/state`).then((res) => res.ok, () => false), 10000, 'server to listen');
@@ -412,6 +417,9 @@ async function main() {
     process.exitCode = 1;
   } finally {
     await cleanup();
+  }
+  } finally {
+    if (launcherBackup) fs.writeFileSync(launcherPath, launcherBackup);
   }
 }
 

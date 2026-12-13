@@ -22,6 +22,10 @@ function parseArgs(argv) {
       console.log(USAGE);
       process.exit(0);
     }
+    if (arg === '--no-launcher') {
+      options.noLauncher = true;
+      continue;
+    }
     const name = { '--port': 'port', '--host': 'host', '--data-dir': 'dataDir' }[arg];
     if (!name || argv[i + 1] === undefined) {
       console.error(`Unknown or incomplete option: ${arg}\n\n${USAGE}`);
@@ -58,15 +62,19 @@ api.server.on('error', (err) => {
 
 api.server.listen(store.listen.port, store.listen.host, () => {
   log(`keep-alive server listening on ${store.listen.host}:${store.listen.port}, data in ${store.dataDir}`);
-  try {
-    const appPath = installLauncher({
-      programDir: __dirname,
-      port: store.listen.port,
-      dataDir: store.dataDir,
-    });
-    log(`保活图标：${appPath}`);
-  } catch (err) {
-    log(`保活图标没生成：${err.message}`);
+  if (options.noLauncher || process.env.QIZI_KEEPALIVE_NO_LAUNCHER === '1') {
+    log('跳过保活图标（测试模式）');
+  } else {
+    try {
+      const appPath = installLauncher({
+        programDir: __dirname,
+        port: store.listen.port,
+        dataDir: store.dataDir,
+      });
+      log(`保活图标：${appPath}`);
+    } catch (err) {
+      log(`保活图标没生成：${err.message}`);
+    }
   }
   hub.start();
 });

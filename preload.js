@@ -39,6 +39,18 @@ contextBridge.exposeInMainWorld('qizi', {
   listMessageArchives: () => ipcRenderer.invoke('openclaw:archive:list'),
   readMessageArchive: (sessionKey) => ipcRenderer.invoke('openclaw:archive:read', sessionKey),
   writeMessageArchive: (payload) => ipcRenderer.invoke('openclaw:archive:write', payload),
+  onArchiveFlush: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('openclaw:archive:flush', handler);
+    return () => ipcRenderer.removeListener('openclaw:archive:flush', handler);
+  },
+  finishArchiveFlush: (payload) => ipcRenderer.send('openclaw:archive:flush-done', payload),
+  onCopyEditDeliver: (callback) => {
+    const handler = (_event, payload) => callback(payload);
+    ipcRenderer.on('copy-edit:deliver', handler);
+    return () => ipcRenderer.removeListener('copy-edit:deliver', handler);
+  },
+  finishCopyEditDeliver: (payload) => ipcRenderer.send('copy-edit:deliver-result', payload),
   chatStream: (payload, runId) => ipcRenderer.invoke('openclaw:chat', { ...payload, runId }),
   onChatDelta: (callback) => {
     const handler = (_event, payload) => {

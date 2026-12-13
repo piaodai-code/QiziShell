@@ -95,6 +95,7 @@ function startFakeHermes() {
     res.statusCode = 404;
     res.end();
   });
+  let interruptNext = false;
   const sockets = new WebSocketServer({ server, path: '/api/ws' });
   sockets.on('connection', (socket) => {
     const event = (type, payload) => socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type, payload } }));
@@ -107,7 +108,12 @@ function startFakeHermes() {
       else if (frame.method === 'prompt.submit') {
         prompts.push(frame.params.text);
         reply({ status: 'streaming' });
-        event('message.complete', { text: '收到' });
+        if (interruptNext) {
+          interruptNext = false;
+          event('message.complete', { text: '', status: 'interrupted' });
+        } else {
+          event('message.complete', { text: '收到', status: 'complete' });
+        }
       } else reply({ ok: true });
     });
   });
@@ -115,6 +121,7 @@ function startFakeHermes() {
     server.listen(0, '127.0.0.1', () => {
       resolve({
         prompts,
+        interruptNext() { interruptNext = true; },
         url: `http://127.0.0.1:${server.address().port}`,
         close: () => {
           for (const socket of sockets.clients) socket.terminate();

@@ -3,6 +3,7 @@ const path = require('node:path');
 
 const root = path.join(__dirname, '..');
 
+const fast = process.argv.includes('--fast');
 const steps = [
   ['lint', 'npm', ['run', 'lint']],
   ['test:meeting-relay', 'npm', ['run', 'test:meeting-relay']],
@@ -17,7 +18,9 @@ const steps = [
   ['automation-schedule-smoke', 'node', ['scripts/automation-schedule-smoke.js']],
   ['copy-edit-model-smoke', 'node', ['scripts/copy-edit-model-smoke.js']],
   ['history-archive-reset-smoke', 'node', ['scripts/history-archive-reset-smoke.js']],
-];
+  ['stage2-shell-smoke', 'node', ['scripts/stage2-shell-smoke.js']],
+  ['stt-cloud-smoke', 'node', ['scripts/stt-cloud-smoke.js']],
+].filter((step) => !(fast && step[0] === 'test:keepalive-server'));
 
 function formatMs(ms) {
   return `${(ms / 1000).toFixed(2)}s`;
@@ -25,7 +28,7 @@ function formatMs(ms) {
 
 let failed = 0;
 const started = Date.now();
-console.log(`npm test: ${steps.length} steps`);
+console.log(`${fast ? 'npm run test:fast' : 'npm test'}: ${steps.length} steps`);
 
 for (const [name, command, args] of steps) {
   const stepStarted = Date.now();

@@ -28,7 +28,7 @@ function loadFunctions(filePath, names, preamble, exported) {
 }
 
 const appPath = path.join(__dirname, '../app.js');
-const mainPath = path.join(__dirname, '../main.js');
+const historyMainPath = path.join(__dirname, '../history-main.js');
 
 const archiveFns = loadFunctions(
   appPath,
@@ -67,7 +67,7 @@ const archiveFns = loadFunctions(
 );
 
 const historyFns = loadFunctions(
-  mainPath,
+  historyMainPath,
   [
     'normalizeHistoryRole',
     'isToolHistoryRole',
@@ -175,4 +175,179 @@ try {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+const coldDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qizi-archive-lazy-'));
+try {
+  const coldStore = createMessageArchiveStore(coldDir);
+  coldStore.write(sessionKey, history);
+  const coldCache = new Map();
+  const summary = [{
+    who: 'them',
+    text: '交接摘要',
+    serverId: 'handoff-1',
+    sentAtMs: 2_000_000,
+  }];
+  const disk = coldCache.has(sessionKey) ? coldCache.get(sessionKey) : coldStore.read(sessionKey);
+  if (disk.length !== 50) throw new Error(`cold session did not read the disk archive: ${disk.length}`);
+  const lazyMerged = mergeArchiveRecords(disk, summary);
+  coldCache.set(sessionKey, lazyMerged);
+  coldStore.write(sessionKey, lazyMerged);
+  const lazyReread = coldStore.read(sessionKey);
+  if (lazyReread.length !== 51) {
+    throw new Error(`lazy reset sync dropped history: ${lazyReread.length}`);
+  }
+  if (!lazyReread.some((message) => message.serverId === 'hist-0' && message.text === '历史 0')) {
+    throw new Error('lazy reset sync lost the oldest disk message');
+  }
+  if (!lazyReread.some((message) => message.text === '交接摘要')) {
+    throw new Error('lazy reset sync did not keep the summary');
+  }
+} finally {
+  fs.rmSync(coldDir, { recursive: true, force: true });
+}
+
+const { createHandoffFeature } = require('../handoff-main');
+const handoffFeatureProbe = createHandoffFeature({
+  extractMessageText: () => '',
+  getSessionKey: () => '',
+  ensureGateway: () => { throw new Error('unused'); },
+  invalidateDisplayChatHistory: () => {},
+  debugEvent: () => {},
+  formatGatewayError: (err) => err?.message || '',
+  isMeetingA2ASessionKey: () => false,
+  parseAgentIdFromSessionKey: () => '',
+  shellSessionKeyForAgent: () => '',
+  getGateway: () => null,
+  convertHistoryMessages: () => [],
+  broadcastToRenderers: () => {},
+});
+const staleChild = { parentSessionKey: sessionKey };
+if (handoffFeatureProbe.childSessionStillOpen(staleChild)) {
+  throw new Error('a status-less stale child session was treated as running');
+}
+const expiredChild = { updatedAt: Date.now() - 16 * 60 * 1000 };
+if (handoffFeatureProbe.childSessionStillOpen(expiredChild)) {
+  throw new Error('an incomplete child older than 15 minutes was treated as running');
+}
+const recentChild = { updatedAt: Date.now() - 60 * 1000 };
+if (!handoffFeatureProbe.childSessionStillOpen(recentChild)) {
+  throw new Error('a recently active incomplete child was ignored');
+}
+if (!handoffFeatureProbe.childSessionStillOpen({ status: 'running', updatedAt: 1 })) {
+  throw new Error('a running child was ignored');
+}
+if (handoffFeatureProbe.childSessionStillOpen({ status: 'done' })) {
+  throw new Error('a finished child was treated as running');
+}
+
 console.log('history-archive reset smoke ok');
+
+const { createHistoryFeature } = require('../history-main');
+let conciseMessages = true;
+const historyFeature = createHistoryFeature({
+  loadShellSettings: () => ({ conciseMessages }),
+  dedupeForwardHistoryMessages: (messages) => messages,
+  chatHistoryTextMaxChars: 100000,
+});
+
+function injected(text) {
+  return {
+    role: 'assistant',
+    provider: 'openclaw',
+    model: 'gateway-injected',
+    content: text,
+  };
+}
+
+const progress = injected('[5/10] ✅ 剪辑完成');
+const plain = injected('内部流水账，不该出现在精简窗口');
+const handoff = injected('【新会话交接摘要】\n上一轮做完了');
+const midStep = injected('内部记录提到 [1/3] 但不是进度条');
+
+if (historyFeature.shouldOmitConciseClientMessage(progress)) {
+  throw new Error('concise mode dropped a [N/M] progress inject');
+}
+if (historyFeature.shouldOmitConciseClientMessage(handoff)) {
+  throw new Error('concise mode dropped the handoff card');
+}
+if (!historyFeature.shouldOmitConciseClientMessage(plain)) {
+  throw new Error('concise mode kept an unmarked gateway inject');
+}
+if (!historyFeature.shouldOmitConciseClientMessage(midStep)) {
+  throw new Error('a gateway inject that does not start with [N/M] was kept');
+}
+if (historyFeature.shouldHideHistoryMessage(progress) || historyFeature.shouldHideHistoryMessage(handoff)) {
+  throw new Error('concise history hid a progress line or the handoff card');
+}
+if (!historyFeature.shouldHideHistoryMessage(plain)) {
+  throw new Error('concise history showed an unmarked gateway inject');
+}
+if (historyFeature.isDeliveryMirrorEvent({ message: progress })) {
+  throw new Error('a live [N/M] inject was still treated as a delivery mirror');
+}
+if (!historyFeature.isDeliveryMirrorEvent({ message: plain })) {
+  throw new Error('a live unmarked inject was not filtered');
+}
+
+conciseMessages = false;
+if (historyFeature.shouldHideHistoryMessage(progress) || historyFeature.shouldHideHistoryMessage(plain)) {
+  throw new Error('turning concise mode off still hid a gateway inject');
+}
+const shown = historyFeature.convertHistoryMessages([progress, plain, handoff]);
+if (shown.length !== 3) {
+  throw new Error(`concise off should show every gateway inject, got ${shown.length}`);
+}
+
+const continuationSource = extractFunction(
+  fs.readFileSync(appPath, 'utf8'),
+  'applyCurrentSessionContinuation',
+);
+const continuationFactory = new Function(`
+  const harness = {
+    activeRunId: null,
+    busy: false,
+    currentRunId: 0,
+    lastOwnedRunFinishedAt: 0,
+    bubble: null,
+    tailCalls: 0,
+    doneCalls: [],
+  };
+  function continuationExtendsShown() { return false; }
+  function setBusy(value) { harness.busy = value; }
+  function setStatus() {}
+  function reconcileOpenSessionTail() { harness.tailCalls += 1; }
+  function findAssistantStreamTarget(runId) {
+    return harness.bubble && harness.bubble.runId === runId ? harness.bubble : null;
+  }
+  function ensureChatTimeline() {
+    return {
+      enqueueDelta() {},
+      enqueueDone(payload) { harness.doneCalls.push(payload); },
+    };
+  }
+  ${continuationSource
+    .replace(/\bactiveRunId\b/g, 'harness.activeRunId')
+    .replace(/\blastOwnedRunFinishedAt\b/g, 'harness.lastOwnedRunFinishedAt')
+    .replace(/\bcurrentRunId\b/g, 'harness.currentRunId')
+    .replace(/\bbusy\b/g, 'harness.busy')}
+  return { applyCurrentSessionContinuation, harness };
+`);
+const { applyCurrentSessionContinuation, harness } = continuationFactory();
+
+applyCurrentSessionContinuation({ state: 'final', text: '[5/10] ✅ 剪辑完成' });
+if (harness.tailCalls !== 1 || harness.doneCalls.length !== 0) {
+  throw new Error(`external final with no run should refresh the tail, got tail=${harness.tailCalls} done=${harness.doneCalls.length}`);
+}
+
+harness.activeRunId = 7;
+applyCurrentSessionContinuation({ state: 'final', text: '[6/10] ✅ 下一步' });
+if (harness.tailCalls !== 2 || harness.doneCalls.length !== 0) {
+  throw new Error('external final with no streaming bubble should refresh the tail');
+}
+
+harness.bubble = { runId: 7, streaming: true, text: '正在写' };
+applyCurrentSessionContinuation({ state: 'final', text: '写完了', replace: true });
+if (harness.tailCalls !== 2 || harness.doneCalls.length !== 1 || harness.doneCalls[0].runId !== 7) {
+  throw new Error(`a live streaming bubble should still finish in place, got ${JSON.stringify(harness.doneCalls)}`);
+}
+
+console.log('inject progress smoke ok');

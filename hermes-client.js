@@ -121,23 +121,22 @@ const MAIN_WINDOW_CONTEXT_TOKENS = 131072;
 function contextDetailFromHermes(payload) {
   const usage = payload && typeof payload.usage === 'object' ? payload.usage : payload;
   if (!usage || typeof usage !== 'object') return null;
-  let used = finiteNumber(usage.context_used ?? usage.used ?? usage.context_tokens ?? usage.last_prompt_tokens);
+  const reportedUsed = finiteNumber(usage.context_used ?? usage.context_tokens ?? usage.last_prompt_tokens);
   let max = finiteNumber(usage.context_max ?? usage.max ?? usage.context_length);
   const input = finiteNumber(usage.input ?? usage.input_tokens);
   const output = finiteNumber(usage.output ?? usage.output_tokens);
-  const hasUsageShape = used != null || max != null || input != null || output != null
+  const hasUsageShape = reportedUsed != null || max != null || input != null || output != null
     || finiteNumber(usage.calls ?? usage.total ?? usage.total_tokens) != null;
   if (!hasUsageShape) return null;
+  const occupancyKnown = reportedUsed != null;
+  const used = occupancyKnown ? Math.max(0, reportedUsed) : 0;
   if (max == null || max <= 0) max = MAIN_WINDOW_CONTEXT_TOKENS;
-  if (used == null) used = 0;
-  let percent = finiteNumber(usage.context_percent ?? usage.percent);
-  if (percent == null && max > 0) {
-    percent = Math.min(100, Math.round((used / max) * 100));
-  }
+  const percent = Math.min(100, Math.round((used / max) * 100));
   return {
     used,
     max,
     percent,
+    occupancyKnown,
     fresh: usage.context_estimated !== true && usage.fresh !== false,
     input: input == null ? 0 : input,
     output: output == null ? 0 : output,
@@ -474,7 +473,7 @@ class HermesClient extends EventEmitter {
     };
   }
 
-  async submit({ text, images, files }) {
+  async submit({ text, images, files, queued = false }) {
     if (!this.liveSessionId) throw new Error('Not connected');
     const list = Array.isArray(images) ? images : [];
     for (const image of list) {
@@ -503,6 +502,7 @@ class HermesClient extends EventEmitter {
     return this.rpc('prompt.submit', {
       session_id: this.liveSessionId,
       text: body,
+      ...(queued ? { queued: true } : {}),
     }, RPC_TIMEOUT_MS);
   }
 
@@ -511,12 +511,73 @@ class HermesClient extends EventEmitter {
     return this.rpc('session.interrupt', { session_id: this.liveSessionId }, 15000);
   }
 
+  rememberContext(detail) {
+    if (!detail) return null;
+    this.lastContextDetail = detail;
+    this.emit('context', detail);
+    return detail;
+  }
+
   async context() {
     if (!this.liveSessionId) return null;
     const result = await this.rpc('session.usage', { session_id: this.liveSessionId }, 15000);
-    const detail = contextDetailFromHermes(result);
-    if (detail) this.emit('context', detail);
-    return detail;
+    let detail = contextDetailFromHermes(result);
+    if (!detail?.occupancyKnown) {
+      try {
+        const breakdown = await this.rpc('session.context_breakdown', {
+          session_id: this.liveSessionId,
+        }, 20000);
+        const occupied = contextDetailFromHermes(breakdown);
+        if (occupied?.occupancyKnown && occupied.used > 0) {
+          detail = {
+            ...(detail || {}),
+            used: occupied.used,
+            max: occupied.max,
+            percent: occupied.percent,
+            fresh: occupied.fresh,
+            occupancyKnown: true,
+            input: detail?.input ?? 0,
+            output: detail?.output ?? 0,
+            cost: detail?.cost ?? occupied.cost ?? null,
+          };
+        }
+      } catch {
+        // 估算读不到时保留 session.usage 里的计数
+      }
+    }
+    return this.rememberContext(detail);
+  }
+
+  async activeChildHandoffError(sessionId) {
+    const blocked = '当前有子会话正在运行，请等待完成后再交接';
+    const finished = new Set([
+      'done', 'failed', 'error', 'interrupted', 'killed', 'timeout',
+      'completed', 'complete', 'cancelled', 'canceled', 'dismissed',
+      'stopped', 'finished', 'idle',
+    ]);
+    const stillOpen = (row) => {
+      if (!row || typeof row !== 'object') return false;
+      const status = String(row.status || row.state || '').trim().toLowerCase();
+      if (status && finished.has(status)) return false;
+      if (row.exited === true || row.ended_at || row.endedAt || row.finished_at) return false;
+      return true;
+    };
+    try {
+      const roster = await this.rpc('subagent.roster', {}, 15000);
+      const sessions = Array.isArray(roster?.sessions) ? roster.sessions : [];
+      const mine = sessions.find((row) => String(row?.session_id || '') === String(sessionId));
+      if (mine && (Number(mine.subagents) > 0 || Number(mine.background) > 0)) return blocked;
+    } catch {
+      // 旧网关没有这张名单时，改看当前会话的子会话列表
+    }
+    try {
+      const listed = await this.rpc('subagent.list', { session_id: sessionId }, 15000);
+      const children = Array.isArray(listed?.subagents) ? listed.subagents : [];
+      if (children.some(stillOpen)) return blocked;
+    } catch {
+      // 读不到子会话时不拦交接，避免旧网关完全无法交接
+    }
+    return null;
   }
 
   handoff() {
@@ -524,12 +585,18 @@ class HermesClient extends EventEmitter {
     if (this.handoffRunning) return Promise.reject(new Error('该会话正在交接中'));
     const sessionId = this.liveSessionId;
     this.handoffRunning = true;
-    return this.summarizeForHandoff(sessionId)
+    return this.activeChildHandoffError(sessionId)
+      .then((blocked) => {
+        if (blocked) throw new Error(blocked);
+        return this.summarizeForHandoff(sessionId);
+      })
       .then(async (summary) => {
         if (!summary) throw new Error('未生成有效交接摘要，已取消重置');
         if (!this.ws || this.ws.readyState !== 1 || this.liveSessionId !== sessionId) {
           throw new Error('交接时连接已断开');
         }
+        const blocked = await this.activeChildHandoffError(sessionId);
+        if (blocked) throw new Error(blocked);
         const opened = await this.rpc('session.create', {
           messages: [{ role: 'assistant', content: summary }],
         }, RPC_TIMEOUT_MS);
@@ -656,9 +723,10 @@ class HermesClient extends EventEmitter {
       const text = String(payload.text || this.streamBuffer || '');
       this.streamBuffer = '';
       this.thoughtTail = '';
-      this.emit('complete', { text });
+      this.emit('complete', { text, status: String(payload.status || 'complete') });
       const detail = contextDetailFromHermes(payload.usage || payload);
-      if (detail) this.emit('context', detail);
+      if (detail?.occupancyKnown) this.rememberContext(detail);
+      else this.context().catch(() => {});
       return;
     }
     if (type === 'btw.complete') {
@@ -672,8 +740,8 @@ class HermesClient extends EventEmitter {
       return;
     }
     if (type === 'session.usage') {
-      const detail = contextDetailFromHermes(payload);
-      if (detail) this.emit('context', detail);
+      const detail = contextDetailFromHermes(payload.usage || payload);
+      if (detail?.occupancyKnown) this.rememberContext(detail);
       return;
     }
     if (type === 'error') {

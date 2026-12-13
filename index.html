@@ -80,8 +80,8 @@
         <span class="composer-handoff-dot" aria-hidden="true"></span>
         <span class="composer-handoff-text" id="composer-handoff-text"></span>
         <div class="composer-handoff-actions">
-          <button type="button" class="composer-handoff-btn composer-handoff-btn-primary" id="handoff-now-btn">立即</button>
-          <button type="button" class="composer-handoff-btn" id="handoff-cancel-btn">取消</button>
+          <button type="button" class="composer-handoff-btn composer-handoff-btn-primary" id="handoff-now-btn">立即交接</button>
+          <button type="button" class="composer-handoff-btn" id="handoff-cancel-btn">忽略</button>
         </div>
       </div>
       <div class="composer-body" id="composer-body">
@@ -107,10 +107,6 @@
               <button type="button" class="attach-item" id="emoji-btn" title="表情" aria-expanded="false" aria-haspopup="true">
                 <img src="assets/icons/face.png" alt="" aria-hidden="true">
                 <span>表情</span>
-              </button>
-              <button type="button" class="attach-item icon-btn-mic is-disabled" id="mic-btn" title="语音输入（请先在设置中安装语音识别）" aria-disabled="true">
-                <img src="assets/icons/mic.png" alt="" aria-hidden="true">
-                <span>语音输入</span>
               </button>
             </div>
           </div>
@@ -178,8 +174,23 @@
           <span class="composer-quote-text" id="composer-quote-text"></span>
         </div>
         <textarea id="input" placeholder="输入消息，输入 / 看可用命令…" rows="1"></textarea>
+        <div class="composer-stt-bar" id="composer-stt-bar" hidden>
+          <canvas class="composer-stt-wave" id="composer-stt-wave" aria-hidden="true"></canvas>
+          <span class="composer-stt-timer" id="composer-stt-timer">0:00</span>
+          <button type="button" class="composer-stt-icon-btn" id="composer-stt-cancel" title="取消" aria-label="取消语音输入">
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <button type="button" class="composer-stt-icon-btn" id="composer-stt-stop" title="停止并转文字" aria-label="停止语音输入">
+            <span class="composer-stt-stop-mark" aria-hidden="true"></span>
+          </button>
+        </div>
         <button type="button" class="composer-detach-btn" id="composer-detach-btn" title="使窗口分开" aria-label="使窗口分开" aria-pressed="false">
           <img src="assets/icons/composer-window-expand.png" alt="" aria-hidden="true">
+        </button>
+        <button type="button" class="composer-mic-btn icon-btn-mic is-disabled" id="mic-btn" title="语音输入（请先在设置中安装语音识别）" aria-label="语音输入" aria-disabled="true">
+          <img src="assets/icons/mic.png" alt="" aria-hidden="true">
         </button>
         <button type="button" class="composer-send-btn" id="composer-send-btn" title="发送" aria-label="发送" disabled>
           <svg class="composer-send-icon composer-send-icon-send" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
@@ -408,7 +419,7 @@
             <input type="checkbox" id="settings-auto-handoff" checked>
             <span class="settings-check-line">
               <span>上下文偏高时自动交接新会话</span>
-              <span class="settings-check-note">空闲且达 75% 时倒数 5 秒开启新会话</span>
+              <span class="settings-check-note">空闲且达 85% 时倒数 5 秒，未点立即交接则忽略</span>
             </span>
           </label>
           <div class="settings-sound-row">
@@ -438,11 +449,39 @@
         </div>
         <div class="settings-tab-panel" id="settings-panel-stt" role="tabpanel" aria-labelledby="settings-tab-stt" data-settings-panel="stt" hidden>
         <section class="settings-section" id="settings-stt-section">
+          <div class="settings-stt-provider" role="radiogroup" aria-label="识别方式">
+            <label class="settings-check" for="settings-stt-provider-local">
+              <input type="radio" name="settings-stt-provider" id="settings-stt-provider-local" value="local" checked>
+              <span>本地识别</span>
+            </label>
+            <label class="settings-check" for="settings-stt-provider-cloud">
+              <input type="radio" name="settings-stt-provider" id="settings-stt-provider-cloud" value="cloud">
+              <span>云端识别</span>
+            </label>
+          </div>
           <p class="settings-hint" id="settings-stt-hint"></p>
+          <div id="settings-stt-cloud" hidden>
+            <label class="settings-field">
+              <span class="settings-label">接口地址</span>
+              <input type="url" class="settings-input" id="settings-stt-cloud-url" placeholder="https://api.openai.com/v1" spellcheck="false" autocomplete="off">
+            </label>
+            <label class="settings-field">
+              <span class="settings-label">模型</span>
+              <input type="text" class="settings-input" id="settings-stt-cloud-model" placeholder="gpt-4o-mini-transcribe" spellcheck="false" autocomplete="off">
+            </label>
+            <label class="settings-field">
+              <span class="settings-label">API Key</span>
+              <div class="settings-token-row">
+                <input type="password" class="settings-input" id="settings-stt-cloud-key" placeholder="云端 API Key" spellcheck="false" autocomplete="off">
+                <button type="button" class="settings-inline-btn" id="settings-stt-cloud-key-toggle" title="显示/隐藏">显示</button>
+              </div>
+              <span class="settings-field-note" id="settings-stt-cloud-key-note"></span>
+            </label>
+          </div>
           <span class="settings-status" id="settings-stt-status" hidden></span>
           <div class="settings-stt-unsupported" id="settings-stt-unsupported" hidden></div>
           <div class="settings-stt-install-panel" id="settings-stt-install-panel" hidden>
-            <p class="settings-stt-intro">将自动安装 <strong>mlx-whisper-small</strong>（Apple Silicon 本地识别，无需选模型）。安装内容如下：</p>
+            <p class="settings-stt-intro">将自动安装 <strong>Qwen3-ASR 1.7B</strong>（Apple Silicon 本地识别，中英混说、带标点）。安装内容如下：</p>
             <ul class="settings-stt-components" id="settings-stt-components"></ul>
             <p class="settings-stt-total" id="settings-stt-total"></p>
             <div class="settings-row-actions">
@@ -454,7 +493,7 @@
             </div>
           </div>
           <div class="settings-stt-ready-panel" id="settings-stt-ready-panel" hidden>
-            <p class="settings-stt-ready-msg">✓ 本地语音识别已就绪（mlx-whisper-small）</p>
+            <p class="settings-stt-ready-msg" id="settings-stt-ready-msg">✓ 本地语音识别已就绪（Qwen3-ASR 1.7B）</p>
             <div class="settings-stt-test">
               <div class="settings-stt-test-header">
                 <span class="settings-label">测试识别（最长 30 秒）</span>
@@ -610,6 +649,11 @@
   <script src="tool-stream.js"></script>
   <script src="chat-timeline.js"></script>
   <script src="code-block.js"></script>
+  <script src="history-archive-client.js"></script>
+  <script src="handoff-ui.js"></script>
+  <script src="composer-attachments-ui.js"></script>
+  <script src="forward-and-multiselect-ui.js"></script>
+  <script src="settings-ui.js"></script>
   <script src="app.js"></script>
   <script src="meeting-view.js"></script>
   <script src="meeting-preset-store.js"></script>

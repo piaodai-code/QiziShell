@@ -44,6 +44,9 @@ contextBridge.exposeInMainWorld('maintaining', {
   pickImages: () => ipcRenderer.invoke('hermes:pick-images'),
   pickFiles: () => ipcRenderer.invoke('hermes:pick-files'),
   exportMessagesWord: (entries) => ipcRenderer.invoke('openclaw:export:word', { entries }),
+  normalizeImage: (dataUrl) => ipcRenderer.invoke('openclaw:normalize-image', dataUrl),
+  getSttStatus: () => ipcRenderer.invoke('openclaw:stt:status'),
+  transcribeStt: (payload) => ipcRenderer.invoke('openclaw:stt:transcribe', payload),
   onStatus: (callback) => {
     const handler = (_event, payload) => callback(payload);
     ipcRenderer.on('hermes:status', handler);

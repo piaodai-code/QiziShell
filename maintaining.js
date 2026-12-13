@@ -472,7 +472,7 @@
   }
 
   function syncSendButton() {
-    const canSend = connected && composerHasSendable();
+    const canSend = connected && composerHasSendable() && !inputEl.disabled;
     const showStop = busy && !composerHasSendable();
     sendBtn.disabled = showStop ? false : !canSend;
     sendBtn.classList.toggle('is-stop', showStop);
@@ -499,10 +499,25 @@
     pendingEl.innerHTML = thumbs + chips;
   }
 
-  function addImages(images) {
+  async function displayImageDataUrl(dataUrl) {
+    if (!window.maintaining?.normalizeImage) return dataUrl;
+    const result = await window.maintaining.normalizeImage(dataUrl);
+    if (!result?.ok || !result.dataUrl) {
+      throw new Error(result?.error || '无法读取图片');
+    }
+    return result.dataUrl;
+  }
+
+  async function addImages(images) {
     for (const image of images || []) {
       if (!image?.dataUrl) continue;
-      pendingImages.push({ dataUrl: image.dataUrl, name: image.name || 'image.png' });
+      try {
+        const dataUrl = await displayImageDataUrl(image.dataUrl);
+        const name = String(image.name || 'image.jpg').replace(/\.hei[cf]$/i, '.jpg');
+        pendingImages.push({ dataUrl, name });
+      } catch (err) {
+        showTransient(err.message || '无法读取图片', 'error');
+      }
     }
     renderPending();
     syncSendButton();
@@ -595,7 +610,7 @@
     if (isImageDropFile(file)) {
       try {
         const dataUrl = await readDroppedFile(file);
-        addImages([{ dataUrl, name: file.name || 'image.png' }]);
+        await addImages([{ dataUrl, name: file.name || 'image.png' }]);
         return 'image';
       } catch (err) {
         console.error('[maintaining] could not read dropped image', err);
@@ -772,6 +787,7 @@
     });
     clearComposerDraft();
     busy = true;
+    cancelHandoffCountdown();
     pinned = true;
     startWorking();
     render();
@@ -1180,6 +1196,318 @@
   }
 
   window.bindComposerMarkdownInput?.(inputEl);
+  bindMaintainerSpeechInput();
+
+  function bindMaintainerSpeechInput() {
+    const micBtn = document.getElementById('mic-btn');
+    const wrapEl = document.getElementById('composer-input-wrap');
+    const barEl = document.getElementById('composer-stt-bar');
+    const waveEl = document.getElementById('composer-stt-wave');
+    const timerEl = document.getElementById('composer-stt-timer');
+    const cancelBtn = document.getElementById('composer-stt-cancel');
+    const stopBtn = document.getElementById('composer-stt-stop');
+    if (!micBtn || !wrapEl || !barEl || !waveEl) return;
+
+    const WAVE_POINTS_GAP = 5;
+    const WAVE_DRAW_MS = 55;
+    const SILENCE_RMS = 0.028;
+    let sttReady = false;
+    let sttProvider = 'local';
+    let sttCloudReady = false;
+    let recording = false;
+    let discard = false;
+    let pending = false;
+    let insertRange = null;
+    let chunks = [];
+    let recorder = null;
+    let stream = null;
+    let startedAt = 0;
+    let timer = null;
+    let audioCtx = null;
+    let analyser = null;
+    let waveRaf = 0;
+
+    function inputReady() {
+      return sttProvider === 'cloud' ? sttCloudReady : sttReady;
+    }
+
+    function updateMic() {
+      micBtn.classList.remove('is-recording');
+      micBtn.disabled = false;
+      if (inputReady()) {
+        micBtn.classList.remove('is-disabled');
+        micBtn.title = sttProvider === 'cloud' ? '语音输入（云端识别）' : '语音输入';
+        micBtn.setAttribute('aria-disabled', 'false');
+      } else {
+        micBtn.classList.add('is-disabled');
+        micBtn.title = sttProvider === 'cloud'
+          ? '请先在设置中填写云端语音识别'
+          : '请先在设置中安装语音识别';
+        micBtn.setAttribute('aria-disabled', 'true');
+      }
+    }
+
+    async function refreshStatus() {
+      if (!window.maintaining?.getSttStatus) return;
+      try {
+        const status = await window.maintaining.getSttStatus();
+        sttReady = status?.ready === true;
+        sttProvider = status?.provider === 'cloud' ? 'cloud' : 'local';
+        sttCloudReady = status?.cloudReady === true;
+      } catch {
+        sttReady = false;
+        sttCloudReady = false;
+      }
+      updateMic();
+    }
+
+    function pickMime(preferMp4) {
+      const candidates = preferMp4
+        ? ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm']
+        : ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+      for (const mime of candidates) {
+        if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(mime)) return mime;
+      }
+      return '';
+    }
+
+    function captureInsertRange() {
+      const length = inputEl.value.length;
+      const start = Math.min(inputEl.selectionStart ?? length, length);
+      const end = Math.min(Math.max(inputEl.selectionEnd ?? start, start), length);
+      insertRange = { start, end };
+    }
+
+    function insertText(text) {
+      const length = inputEl.value.length;
+      const start = Math.min(insertRange?.start ?? inputEl.selectionStart ?? length, length);
+      const end = Math.min(Math.max(insertRange?.end ?? inputEl.selectionEnd ?? start, start), length);
+      insertRange = null;
+      const before = inputEl.value.slice(0, start);
+      const after = inputEl.value.slice(end);
+      const lead = before && !/[\s\n]$/.test(before) ? ' ' : '';
+      const trail = after && !/^[\s\n]/.test(after) ? ' ' : '';
+      const inserted = lead + text + trail;
+      inputEl.value = before + inserted + after;
+      const pos = (before + inserted).length;
+      inputEl.setSelectionRange(pos, pos);
+      inputEl.focus();
+      inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+      syncSendButton();
+    }
+
+    function stopWave() {
+      if (waveRaf) cancelAnimationFrame(waveRaf);
+      waveRaf = 0;
+      if (audioCtx) audioCtx.close().catch(() => {});
+      audioCtx = null;
+      analyser = null;
+    }
+
+    function startWave(media) {
+      stopWave();
+      const ctx2d = waveEl.getContext('2d');
+      if (!ctx2d || !media) return;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      audioCtx = new AudioCtx();
+      if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      const source = audioCtx.createMediaStreamSource(media);
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 2048;
+      analyser.smoothingTimeConstant = 0.72;
+      source.connect(analyser);
+      const timeData = new Uint8Array(analyser.fftSize);
+      const dpr = window.devicePixelRatio || 1;
+      let viewW = 0;
+      let viewH = 0;
+      let slots = 12;
+      let history = new Array(slots).fill(0.08);
+      let lastDrawAt = 0;
+      const draw = (now) => {
+        if (!analyser) return;
+        waveRaf = requestAnimationFrame(draw);
+        if (now - lastDrawAt < WAVE_DRAW_MS) return;
+        lastDrawAt = now;
+        const width = Math.max(80, Math.round(waveEl.clientWidth || 240));
+        const height = Math.max(24, Math.round(waveEl.clientHeight || 28));
+        if (width !== viewW || height !== viewH) {
+          viewW = width;
+          viewH = height;
+          waveEl.width = Math.round(width * dpr);
+          waveEl.height = Math.round(height * dpr);
+          ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
+          const nextSlots = Math.max(12, Math.floor(width / WAVE_POINTS_GAP));
+          if (nextSlots !== slots) {
+            const kept = history.slice(-nextSlots);
+            history = new Array(nextSlots).fill(0.08);
+            history.splice(nextSlots - kept.length, kept.length, ...kept);
+            slots = nextSlots;
+          }
+        }
+        analyser.getByteTimeDomainData(timeData);
+        let sumSq = 0;
+        for (let i = 0; i < timeData.length; i += 1) {
+          const s = timeData[i] / 128 - 1;
+          sumSq += s * s;
+        }
+        const rms = Math.sqrt(sumSq / timeData.length);
+        const level = rms < SILENCE_RMS ? 0.08 : Math.min(1, rms / 0.22);
+        history.push(level);
+        if (history.length > slots) history.shift();
+        ctx2d.clearRect(0, 0, viewW, viewH);
+        ctx2d.fillStyle = '#3c4043';
+        const step = WAVE_POINTS_GAP;
+        const startX = viewW - history.length * step;
+        const midY = viewH / 2;
+        for (let i = 0; i < history.length; i += 1) {
+          const h = Math.max(2, history[i] * (viewH - 4));
+          ctx2d.fillRect(startX + i * step, midY - h / 2, 2, h);
+        }
+      };
+      draw();
+    }
+
+    function showRecording(active) {
+      wrapEl.classList.toggle('is-stt-recording', active);
+      barEl.hidden = !active;
+      if (active && timerEl) timerEl.textContent = '0:00';
+    }
+
+    function stopTracks() {
+      if (recorder && recorder.state !== 'inactive') {
+        try { recorder.stop(); } catch { /* ignore */ }
+      }
+      if (stream) stream.getTracks().forEach((track) => track.stop());
+      stream = null;
+    }
+
+    function setPending(active) {
+      pending = active;
+      inputEl.disabled = active;
+      inputEl.classList.toggle('is-stt-pending', active);
+      syncSendButton();
+    }
+
+    async function finalize(mimeType) {
+      const dropped = discard;
+      discard = false;
+      const parts = dropped ? [] : chunks;
+      chunks = [];
+      stopTracks();
+      recorder = null;
+      updateMic();
+      if (dropped || !parts.length) {
+        insertRange = null;
+        setPending(false);
+        if (!dropped && !parts.length) showTransient('未识别到文字', 'error');
+        return;
+      }
+      micBtn.disabled = true;
+      setPending(true);
+      try {
+        const blob = new Blob(parts, { type: mimeType || 'audio/webm' });
+        const data = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || '').split(',')[1] || '');
+          reader.onerror = () => reject(reader.error || new Error('读取音频失败'));
+          reader.readAsDataURL(blob);
+        });
+        const ext = (mimeType || '').includes('mp4') ? 'mp4' : 'webm';
+        const result = await window.maintaining.transcribeStt({ data, ext });
+        setPending(false);
+        if (!result?.ok) {
+          insertRange = null;
+          showTransient(result?.error || '识别失败', 'error');
+          return;
+        }
+        const text = String(result.text || '').trim();
+        if (!text) {
+          insertRange = null;
+          showTransient('未识别到文字', 'error');
+          return;
+        }
+        insertText(text);
+      } catch (err) {
+        insertRange = null;
+        setPending(false);
+        showTransient(err.message || '识别失败', 'error');
+      } finally {
+        updateMic();
+      }
+    }
+
+    function stopRecording() {
+      if (!recording) return;
+      recording = false;
+      clearInterval(timer);
+      timer = null;
+      stopWave();
+      showRecording(false);
+      if (recorder && recorder.state !== 'inactive') recorder.stop();
+      else {
+        stopTracks();
+        recorder = null;
+        updateMic();
+      }
+    }
+
+    function cancelRecording() {
+      if (!recording) return;
+      discard = true;
+      stopRecording();
+    }
+
+    async function startRecording() {
+      if (recording || pending) return;
+      if (!inputReady()) {
+        showTransient(micBtn.title, 'pending');
+        return;
+      }
+      if (!navigator.mediaDevices?.getUserMedia) {
+        showTransient('当前环境无法访问麦克风', 'error');
+        return;
+      }
+      captureInsertRange();
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err) {
+        insertRange = null;
+        const msg = err?.name === 'NotAllowedError'
+          ? '未授予麦克风权限，请在系统设置中允许 QiziShell 使用麦克风'
+          : (err.message || '无法打开麦克风');
+        showTransient(msg, 'error');
+        return;
+      }
+      chunks = [];
+      const mimeType = pickMime(sttProvider === 'cloud');
+      recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      recorder.ondataavailable = (event) => {
+        if (event.data?.size > 0) chunks.push(event.data);
+      };
+      recorder.onstop = () => {
+        void finalize(recorder?.mimeType || mimeType || 'webm');
+      };
+      recorder.start(250);
+      recording = true;
+      startedAt = Date.now();
+      showRecording(true);
+      requestAnimationFrame(() => startWave(stream));
+      timer = setInterval(() => {
+        const elapsed = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+        if (timerEl) timerEl.textContent = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
+        if (elapsed >= 300) stopRecording();
+      }, 200);
+      updateMic();
+    }
+
+    micBtn.addEventListener('click', () => {
+      if (!recording) void startRecording();
+    });
+    stopBtn?.addEventListener('click', () => stopRecording());
+    cancelBtn?.addEventListener('click', () => cancelRecording());
+    void refreshStatus();
+  }
 
   const INPUT_HISTORY_MAX = 100;
   const inputHistory = [];
@@ -1262,7 +1590,9 @@
       inputHistoryIndex = -1;
       inputHistoryDraft = '';
     }
-    if (handoffCountdownTimer && String(inputEl.value || '').trim()) cancelHandoffCountdown();
+    if (handoffPromptVisible && String(inputEl.value || '').trim()) {
+      cancelHandoffCountdown();
+    }
     syncSendButton();
   });
   inputEl.addEventListener('keydown', (event) => {
@@ -1598,10 +1928,11 @@
     { id: '水滴音.mp3', file: 'assets/sounds/水滴音.mp3' },
   ];
   let autoHandoffEnabled = true;
-  let autoHandoffThreshold = 75;
+  let autoHandoffThreshold = 85;
   let messageSoundEnabled = false;
   let messageSoundId = MESSAGE_SOUNDS[0].id;
   let contextUsageDetail = null;
+  let handoffPromptVisible = false;
   let handoffCountdownTimer = null;
   let handoffCountdownLeft = 0;
   let handoffRunning = false;
@@ -1617,7 +1948,7 @@
   function applyAppSettings(snapshot) {
     autoHandoffEnabled = snapshot?.autoHandoffEnabled !== false;
     const threshold = Math.round(Number(snapshot?.autoHandoffThreshold));
-    autoHandoffThreshold = Number.isFinite(threshold) ? Math.max(50, Math.min(95, threshold)) : 75;
+    autoHandoffThreshold = Number.isFinite(threshold) ? Math.max(50, Math.min(95, threshold)) : 85;
     messageSoundEnabled = snapshot?.messageSoundEnabled === true;
     messageSoundId = normalizeMessageSoundId(snapshot?.messageSoundId);
     if (!autoHandoffEnabled) cancelHandoffCountdown();
@@ -1698,7 +2029,60 @@
     }
     handoffCountdownLeft = 0;
     if (rememberDismiss) handoffDismissedSignature = handoffStateSignature();
+    handoffPromptVisible = false;
     if (!handoffRunning) hideHandoffBar();
+  }
+
+  function handoffPromptBody(pct, left) {
+    const number = Number(pct);
+    const wait = `${left} 秒后自动忽略`;
+    if (!Number.isFinite(number)) return `${wait}（旧记录保留在历史中）`;
+    return `上下文已达 ${Math.round(number)}% · ${wait}（旧记录保留在历史中）`;
+  }
+
+  function showHandoffPrompt({ pct, sound = false } = {}) {
+    if (handoffRunning || handoffCountdownTimer) return;
+    handoffPromptVisible = true;
+    handoffCountdownLeft = 5;
+    const paint = () => {
+      if (composerHandoffTextEl) composerHandoffTextEl.textContent = handoffPromptBody(pct, handoffCountdownLeft);
+      if (!composerHandoffBarEl) return;
+      composerHandoffBarEl.classList.remove('is-running');
+      composerHandoffBarEl.hidden = false;
+      if (handoffNowBtn) handoffNowBtn.disabled = false;
+      if (handoffCancelBtn) handoffCancelBtn.disabled = false;
+    };
+    paint();
+    if (sound) playHandoffSound(handoffStateSignature());
+    handoffCountdownTimer = setInterval(() => {
+      if (handoffRunning) return;
+      if (!connected || busy || requests.length > 0) {
+        cancelHandoffCountdown();
+        return;
+      }
+      handoffCountdownLeft -= 1;
+      if (handoffCountdownLeft <= 0) {
+        cancelHandoffCountdown({ rememberDismiss: true });
+        return;
+      }
+      paint();
+    }, 1000);
+  }
+
+  function currentHandoffPercent() {
+    const detail = contextUsageDetail;
+    if (!detail || detail.used == null || detail.max == null || detail.max <= 0) return null;
+    return detail.percent != null ? detail.percent : Math.min(100, Math.round((detail.used / detail.max) * 100));
+  }
+
+  function requestHandoffPrompt() {
+    if (handoffRunning || !connected) return;
+    if (busy || requests.length > 0) {
+      setStatus('当前会话正在回复中，稍后再交接', 'error');
+      return;
+    }
+    hideContextUsagePopup();
+    showHandoffPrompt({ pct: currentHandoffPercent() });
   }
 
   function appendContextHandoffControls(hasWindow) {
@@ -1726,7 +2110,7 @@
       handoffBtn.textContent = handoffRunning ? '正在交接新会话…' : '立即提炼摘要并开新会话';
       handoffBtn.disabled = handoffRunning || busy || !connected || requests.length > 0;
       handoffBtn.addEventListener('click', () => {
-        void executeSessionHandoff({ manual: true });
+        requestHandoffPrompt();
       });
       handoffBox.append(handoffBtn);
     }
@@ -1736,17 +2120,14 @@
   function renderContextUsagePopover(detail) {
     if (!contextUsagePopover) return;
     contextUsagePopover.innerHTML = '';
-    const max = Number(detail?.max);
-    const windowMax = Number.isFinite(max) && max > 0 ? max : 131072;
-    const usedNumber = Number(detail?.used);
-    const used = Number.isFinite(usedNumber) ? usedNumber : 0;
-    detail = {
-      ...(detail || {}),
-      used,
-      max: windowMax,
-      input: Number.isFinite(Number(detail?.input)) ? Number(detail.input) : 0,
-      output: Number.isFinite(Number(detail?.output)) ? Number(detail.output) : 0,
-    };
+    if (detail?.used == null || detail?.max == null || detail.max <= 0) {
+      const empty = document.createElement('div');
+      empty.className = 'context-usage-empty';
+      empty.textContent = '还没有上下文用量。';
+      contextUsagePopover.appendChild(empty);
+      appendContextHandoffControls(false);
+      return;
+    }
     const pct = detail.percent != null
       ? detail.percent
       : Math.min(100, Math.round((detail.used / detail.max) * 100));
@@ -1837,6 +2218,7 @@
   async function executeSessionHandoff({ manual = false } = {}) {
     if (handoffRunning || !window.maintaining?.handoff) return;
     if (!connected || busy || requests.length > 0) {
+      cancelHandoffCountdown();
       if (manual) setStatus('当前会话正在回复中，稍后再交接', 'error');
       return;
     }
@@ -1854,7 +2236,9 @@
       const result = await window.maintaining.handoff();
       if (!result?.ok) {
         setStatus(result?.error || '自动交接失败，原会话未改动', 'error');
-        handoffDismissedSignature = handoffStateSignature();
+        if (result?.error !== '当前有子会话正在运行，请等待完成后再交接') {
+          handoffDismissedSignature = handoffStateSignature();
+        }
         return;
       }
       handoffCooldownAt = Date.now();
@@ -1873,53 +2257,25 @@
 
   function maybeScheduleAutoHandoff(detail) {
     if (!autoHandoffEnabled || !connected || handoffRunning) return;
-    if (busy || requests.length > 0) return;
+    if (busy || requests.length > 0) {
+      if (handoffPromptVisible) cancelHandoffCountdown();
+      return;
+    }
     if (!detail) return;
+    if (handoffCountdownTimer) return;
     const used = detail.used;
     const max = detail.max;
     if (used == null || max == null || max <= 0) return;
     const pct = detail.percent != null ? detail.percent : Math.min(100, Math.round((used / max) * 100));
-    if (pct < autoHandoffThreshold) {
-      if (handoffCountdownTimer) cancelHandoffCountdown();
+    if (pct < autoHandoffThreshold || String(inputEl?.value || '').trim()) {
+      if (handoffPromptVisible) cancelHandoffCountdown();
       return;
     }
-    if (String(inputEl?.value || '').trim()) return;
     if (Date.now() - handoffCooldownAt < 60_000) return;
     const sig = handoffStateSignature();
     if (sig === handoffDismissedSignature) return;
-    if (handoffCountdownTimer) return;
-
-    cancelHandoffCountdown();
-    handoffCountdownLeft = 5;
-    const paintBar = () => {
-      if (composerHandoffTextEl) {
-        composerHandoffTextEl.textContent = `上下文已达 ${pct}% · ${handoffCountdownLeft} 秒后开启新会话（旧记录保留在历史中）`;
-      }
-    };
-    paintBar();
-    if (composerHandoffBarEl) {
-      composerHandoffBarEl.classList.remove('is-running');
-      composerHandoffBarEl.hidden = false;
-    }
-    playHandoffSound(sig);
-    handoffCountdownTimer = setInterval(() => {
-      if (
-        !autoHandoffEnabled
-        || !connected
-        || busy
-        || requests.length > 0
-        || String(inputEl?.value || '').trim()
-      ) {
-        cancelHandoffCountdown();
-        return;
-      }
-      handoffCountdownLeft -= 1;
-      if (handoffCountdownLeft <= 0) {
-        void executeSessionHandoff({ manual: false });
-        return;
-      }
-      paintBar();
-    }, 1000);
+    if (handoffPromptVisible) return;
+    showHandoffPrompt({ pct, sound: true });
   }
 
   async function refreshContextUsage() {
@@ -1990,6 +2346,7 @@
   window.maintaining.onStream((payload) => {
     const current = streamingMessage();
     current.text = payload?.text || '';
+    if (!busy) cancelHandoffCountdown();
     busy = true;
     if (activityDetail === 'Waiting for Hermes') noteWorking('Writing…');
     if (!paintStreamingText()) render();

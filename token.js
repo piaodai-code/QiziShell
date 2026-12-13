@@ -196,6 +196,12 @@ function drawDaily() {
     dailyHits.push({ day });
   });
   dailyChart.append(plot, bars);
+  const rowWidth = bars.getBoundingClientRect().width;
+  const sevenColumn = (rowWidth - 4 * 6) / 7;
+  const maxBar = Math.max(1, sevenColumn / 2);
+  for (const bar of bars.querySelectorAll('.bar')) {
+    bar.style.maxWidth = `${maxBar}px`;
+  }
 }
 
 function drawModels() {
@@ -232,13 +238,24 @@ function drawModels() {
   });
 }
 
+function providerTraffic(days) {
+  let input = 0;
+  let output = 0;
+  for (const day of days || []) {
+    input += (Number(day.input) || 0) + (Number(day.cacheRead) || 0) + (Number(day.cacheWrite) || 0);
+    output += Number(day.output) || 0;
+  }
+  return { input, output };
+}
+
 function render() {
   if (!report) return;
-  document.getElementById('stat-input').textContent = compact(report.daily.input);
-  document.getElementById('stat-output').textContent = compact(report.daily.output);
+  const traffic = providerTraffic(report.daily.days);
+  document.getElementById('stat-input').textContent = compact(traffic.input);
+  document.getElementById('stat-output').textContent = compact(traffic.output);
   document.getElementById('stat-requests').textContent = exact(report.daily.requests);
-  document.getElementById('stat-input').title = exact(report.daily.input);
-  document.getElementById('stat-output').title = exact(report.daily.output);
+  document.getElementById('stat-input').title = exact(traffic.input);
+  document.getElementById('stat-output').title = exact(traffic.output);
   document.getElementById('daily-range').textContent = rangeText(report.daily.start, report.daily.end);
   document.getElementById('model-range').textContent = rangeText(report.models.start, report.models.end);
   drawDaily();

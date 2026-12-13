@@ -8,6 +8,13 @@ const { MaintainingSession } = require('./maintaining-session');
 const { createKeepaliveFeature } = require('./keepalive-main');
 const { createAutomationFeature } = require('./automation-main');
 const { createTokenFeature } = require('./token-main');
+const { createSettingsFeature } = require('./settings-main');
+const { createHistoryFeature } = require('./history-main');
+const { createAttachmentFeature } = require('./attachment-main');
+const { createHandoffFeature } = require('./handoff-main');
+const { createExportAndForwardFeature } = require('./export-and-forward-main');
+const { createAuxWindowsFeature } = require('./aux-windows-main');
+const { createComposerWindowFeature } = require('./composer-window-main');
 const { buildExportMarkdown } = require('./export-html');
 const { buildExportDocx } = require('./export-docx');
 const { checkForUpdate, downloadAndInstallUpdate } = require('./update-checker');
@@ -52,7 +59,6 @@ const {
   dmScopeRank,
 } = require('./private-channel');
 const { createMessageArchiveStore } = require('./message-archive');
-const { composeServerTranscript } = require('./message-compose');
 
 function isSafeExternalHttpUrl(url) {
   if (typeof url !== 'string') return false;
@@ -99,19 +105,14 @@ const {
   getSttStatus,
   installStt,
   uninstallStt,
-  transcribeAudioFile,
+  transcribeSpeech,
+  normalizeSttProvider,
+  normalizeSttCloudUrl,
+  normalizeSttCloudModel,
 } = require('./stt-manager');
 const { file: tmpFile } = require('tmp-promise');
 
 let mainWindow = null;
-let composerWindow = null;
-let composerSuppressed = false;
-let composerDocked = false;
-let composerReadyToShow = false;
-let liftingComposer = false;
-let composerLiftTimer = null;
-let composerLiftArmed = false;
-let composerGrowSnapshot = null;
 let maintainingWindow = null;
 let maintainerSideKind = '';
 let maintainerSideWidth = 0;
@@ -128,31 +129,9 @@ const maintainerSideWidths = {
 const maintainerSideViews = {};
 let maintainingSession = null;
 
-const FORWARD_DEDUP_MS = 120_000;
-const FORWARD_REGISTRY_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
-const FORWARD_REGISTRY_MAX_ENTRIES = 8000;
 // Gateway chat.history 不传 maxChars 时默认只回 8000 字，并在末尾加 ...(truncated)...
 // 该参数的协议上限是 50 万；网页端按单条消息另取全文，这里对齐到上限。
 const CHAT_HISTORY_TEXT_MAX_CHARS = 500_000;
-const FORWARD_REGISTRY_PATH = () => path.join(app.getPath('userData'), 'forward-sent-registry.json');
-function normalizeDebugMode(input) {
-  const mode = String(input || '').trim().toLowerCase();
-  if (mode === 'stream' || mode === 'session' || mode === 'all') return mode;
-  return '';
-}
-function getEnvDebugMode() {
-  const mode = normalizeDebugMode(process.env.QIZI_DEBUG);
-  if (mode) return mode;
-  if (process.env.QIZI_DEBUG_STREAM === '1') return 'stream';
-  return '';
-}
-const ENV_DEBUG_MODE = getEnvDebugMode();
-let runtimeDebugMode = '';
-
-function getRuntimeDebugMode() {
-  return runtimeDebugMode || '';
-}
-
 function debugEvent(channel, event, payload) {
   const mode = getRuntimeDebugMode();
   const enabled = mode === 'all' || mode === channel;
@@ -162,238 +141,6 @@ function debugEvent(channel, event, payload) {
   } catch {
     // ignore debug log failures
   }
-}
-/** @type {Map<string, Promise<object>>} */
-const forwardInFlight = new Map();
-/** @type {Map<string, number>} */
-const recentForwardScopes = new Map();
-/** @type {Set<string>} */
-const meetingForwardDone = new Set();
-/** @type {Map<string, number> | null} */
-let forwardSentRegistry = null;
-/** @type {Map<string, { sessionKey: string, agentId: string, startedAt: number }>} */
-const pendingForwardRuns = new Map();
-const FORWARD_WATCH_MS = 5 * 60 * 1000;
-
-function watchForwardSession(sessionKey, agentId, gatewayRunId) {
-  if (gatewayRunId) {
-    pendingForwardRuns.set(gatewayRunId, {
-      sessionKey: String(sessionKey || '').trim(),
-      agentId: String(agentId || '').trim(),
-      startedAt: Date.now(),
-    });
-  }
-}
-
-function pruneForwardWatchState() {
-  const now = Date.now();
-  for (const [runId, meta] of pendingForwardRuns) {
-    if (now - meta.startedAt > FORWARD_WATCH_MS) pendingForwardRuns.delete(runId);
-  }
-}
-
-function finishForwardRun(gatewayRunId) {
-  pendingForwardRuns.delete(gatewayRunId);
-}
-
-const FORWARD_SCOPE_START = '【转发开始】';
-const FORWARD_SCOPE_END = '【转发结束】';
-const FORWARD_SCOPE_COMMENT = '【留言】';
-
-function extractForwardScopeContent(message) {
-  const trimmed = String(message || '').trim();
-  const start = trimmed.indexOf(FORWARD_SCOPE_START);
-  const end = trimmed.indexOf(FORWARD_SCOPE_END);
-  if (start >= 0 && end > start) {
-    const body = trimmed.slice(start + FORWARD_SCOPE_START.length, end).trim();
-    const commentIdx = trimmed.indexOf(FORWARD_SCOPE_COMMENT, end);
-    const comment = commentIdx >= 0
-      ? trimmed.slice(commentIdx + FORWARD_SCOPE_COMMENT.length).trim()
-      : '';
-    return comment ? `${body}\0${comment}` : body;
-  }
-  return trimmed;
-}
-
-function forwardHistoryFingerprint(msg) {
-  if (!msg || msg.who !== 'me') return null;
-  const text = String(msg.text || '');
-  if (!text.includes(FORWARD_SCOPE_START) && !/"kind"\s*:\s*"forwarded-message"/.test(text)) {
-    return null;
-  }
-  const content = extractForwardScopeContent(text);
-  if (!content) return null;
-  return content.includes('\0') ? content.split('\0')[0] : content;
-}
-
-function dedupeForwardHistoryMessages(list) {
-  if (!Array.isArray(list) || list.length === 0) return list;
-  const out = [];
-  for (const msg of list) {
-    if (msg?.who !== 'me') {
-      out.push(msg);
-      continue;
-    }
-    const fp = forwardHistoryFingerprint(msg);
-    if (!fp) {
-      out.push(msg);
-      continue;
-    }
-    const prev = out.length > 0 ? out[out.length - 1] : null;
-    const prevFp = prev?.who === 'me' ? forwardHistoryFingerprint(prev) : null;
-    if (prevFp && prevFp === fp) continue;
-    out.push(msg);
-  }
-  return out;
-}
-
-function buildForwardDedupeScope(agentIds, message, dedupeScope) {
-  const explicit = typeof dedupeScope === 'string' ? dedupeScope.trim() : '';
-  if (explicit) return explicit;
-  const normalizedIds = [...new Set(agentIds.map((id) => id.trim()).filter(Boolean))].sort().join(',');
-  const contentKey = extractForwardScopeContent(message);
-  return crypto
-    .createHash('sha256')
-    .update(normalizedIds)
-    .update('\0')
-    .update(contentKey)
-    .digest('hex')
-    .slice(0, 40);
-}
-
-function buildForwardIdempotencyKey(scope, agentId) {
-  return `qizi-fwd-${scope}-${agentId}`.slice(0, 120);
-}
-
-function isMeetingForwardScope(dedupeScope) {
-  return typeof dedupeScope === 'string' && dedupeScope.startsWith('meeting-fwd:');
-}
-
-function buildManualForwardAttemptKey() {
-  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function dedupeAgentEntries(rawAgents) {
-  const byId = new Map();
-  for (const agent of rawAgents) {
-    const id = typeof agent?.id === 'string' ? agent.id.trim() : '';
-    if (!id || byId.has(id)) continue;
-    byId.set(id, agent);
-  }
-  return [...byId.values()];
-}
-
-function uniqueAgentsMatchingIds(rawAgents, ids) {
-  const idSet = new Set(
-    (Array.isArray(ids) ? ids : [])
-      .filter((id) => typeof id === 'string' && id.trim())
-      .map((id) => id.trim()),
-  );
-  if (idSet.size === 0) return [];
-  return dedupeAgentEntries(rawAgents.filter((agent) => idSet.has(agent?.id)));
-}
-
-function pruneRecentForwardScopes(now = Date.now()) {
-  for (const [scope, ts] of recentForwardScopes) {
-    if (now - ts > FORWARD_DEDUP_MS) recentForwardScopes.delete(scope);
-  }
-}
-
-function loadForwardSentRegistry() {
-  if (forwardSentRegistry) return forwardSentRegistry;
-  forwardSentRegistry = new Map();
-  try {
-    const raw = fs.readFileSync(FORWARD_REGISTRY_PATH(), 'utf8');
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object') {
-      for (const [key, ts] of Object.entries(parsed)) {
-        if (typeof key === 'string' && typeof ts === 'number') {
-          forwardSentRegistry.set(key, ts);
-        }
-      }
-    }
-  } catch {
-    // ignore missing or corrupt registry
-  }
-  pruneForwardSentRegistry();
-  for (const key of forwardSentRegistry.keys()) {
-    const marker = ':meeting-fwd:';
-    const pos = key.indexOf(marker);
-    if (pos >= 0) {
-      const meetingId = key.slice(pos + marker.length).split(':')[0];
-      if (meetingId) meetingForwardDone.add(meetingId);
-    }
-  }
-  return forwardSentRegistry;
-}
-
-function pruneForwardSentRegistry(now = Date.now()) {
-  if (!forwardSentRegistry) return;
-  for (const [key, ts] of forwardSentRegistry) {
-    if (now - ts > FORWARD_REGISTRY_RETENTION_MS) forwardSentRegistry.delete(key);
-  }
-  if (forwardSentRegistry.size <= FORWARD_REGISTRY_MAX_ENTRIES) return;
-  const sorted = [...forwardSentRegistry.entries()].sort((a, b) => a[1] - b[1]);
-  const dropCount = sorted.length - FORWARD_REGISTRY_MAX_ENTRIES;
-  for (let i = 0; i < dropCount; i += 1) {
-    forwardSentRegistry.delete(sorted[i][0]);
-  }
-}
-
-function saveForwardSentRegistry() {
-  if (!forwardSentRegistry) return;
-  pruneForwardSentRegistry();
-  try {
-    fs.writeFileSync(
-      FORWARD_REGISTRY_PATH(),
-      JSON.stringify(Object.fromEntries(forwardSentRegistry)),
-      'utf8',
-    );
-  } catch (err) {
-    console.warn('[qizi] save forward registry failed:', err.message);
-  }
-}
-
-function forwardBodyRegistryKey(agentId, message) {
-  const agent = String(agentId || '').trim();
-  if (!agent) return '';
-  const contentKey = extractForwardScopeContent(message);
-  const bodyOnly = contentKey.includes('\0') ? contentKey.split('\0')[0] : contentKey;
-  if (!bodyOnly) return '';
-  const hash = crypto.createHash('sha256').update(bodyOnly).digest('hex').slice(0, 32);
-  return `${agent}:fwd-body:${hash}`;
-}
-
-function forwardSentRegistryKey(agentId, scope) {
-  return `${String(agentId || '').trim()}:${String(scope || '').trim()}`;
-}
-
-function isForwardAlreadySent(agentId, scope) {
-  const key = forwardSentRegistryKey(agentId, scope);
-  if (!key || key === ':') return false;
-  return loadForwardSentRegistry().has(key);
-}
-
-function isForwardBodyAlreadySent(agentId, message) {
-  const key = forwardBodyRegistryKey(agentId, message);
-  if (!key || !key.includes(':fwd-body:')) return false;
-  return loadForwardSentRegistry().has(key);
-}
-
-function markForwardSent(agentId, scope, message) {
-  const key = forwardSentRegistryKey(agentId, scope);
-  if (key && key !== ':') {
-    loadForwardSentRegistry().set(key, Date.now());
-    if (scope.startsWith('meeting-fwd:')) {
-      const meetingId = scope.split(':')[1];
-      if (meetingId) meetingForwardDone.add(meetingId);
-    }
-  }
-  const bodyKey = forwardBodyRegistryKey(agentId, message);
-  if (bodyKey && bodyKey.includes(':fwd-body:')) {
-    loadForwardSentRegistry().set(bodyKey, Date.now());
-  }
-  saveForwardSentRegistry();
 }
 
 function getAuthorizedMainWindow(event) {
@@ -565,24 +312,13 @@ function isAllowedSttAudioPath(audioPath) {
   });
   return allowedRoots.some((root) => resolved.startsWith(root));
 }
-let aboutWindow = null;
 let meetingHelpWindow = null;
-let historyWindow = null;
-let historyWindowContext = null;
-let copyEditWindow = null;
-let copyEditClosing = false;
-let copyEditClosePrompt = false;
-let copyEditDirty = false;
-let copyEditCloseWait = null;
 let agentFilesWindow = null;
 let agentFilesClosing = false;
 let agentFilesClosePrompt = false;
 let agentFilesDirty = false;
 let agentFilesSaveWait = null;
 let agentFilesContext = null;
-let copyEditPayload = null;
-let updateWindow = null;
-let pendingUpdateInfo = null;
 let auxiliaryModalRefCount = 0;
 /** @type {Map<string, { fullText: string, resolve: Function, reject: Function, timeout: NodeJS.Timeout, lastEventAt: number }>} */
 const pendingMeetingRuns = new Map();
@@ -718,39 +454,81 @@ const STREAM_TIMEOUT_MS = 15 * 60 * 1000;
 const BTW_TIMEOUT_MS = 2 * 60 * 1000;
 /** @type {Map<string, { sender: Electron.WebContents, question: string, startedAt: number, timeout?: NodeJS.Timeout }>} */
 const pendingBtwRuns = new Map();
-let openClawConfigCache = null;
 let sessionKey = null;
 let privateChannelStore = null;
 const DEFAULT_SESSION_KEY = 'agent:main:main';
 const SHELL_SESSION_MAIN_KEY = 'main';
 const STATE_PATH = path.join(app.getPath('userData'), 'window-state.json');
-const COMPOSER_STATE_PATH = path.join(app.getPath('userData'), 'composer-window-state.json');
-const COMPOSER_MIN_WIDTH = 380;
-const COMPOSER_MIN_HEIGHT = 240;
-const COMPOSER_DEFAULT_HEIGHT = 300;
-const COPY_EDIT_STATE_PATH = path.join(app.getPath('userData'), 'copy-edit-window-state.json');
-const HISTORY_STATE_PATH = path.join(app.getPath('userData'), 'history-window-state.json');
 const AGENT_FILES_STATE_PATH = path.join(app.getPath('userData'), 'agent-files-window-state.json');
 const messageArchive = createMessageArchiveStore(path.join(app.getPath('userData'), 'message-archive'));
-const HISTORY_MIN_WIDTH = 360;
-const HISTORY_MIN_HEIGHT = 420;
-const HISTORY_DEFAULT_WIDTH = 480;
-const HISTORY_DEFAULT_HEIGHT = 760;
-const COPY_EDIT_MIN_WIDTH = 720;
-const COPY_EDIT_MIN_HEIGHT = 480;
-const COPY_EDIT_DEFAULT_WIDTH = 960;
-const COPY_EDIT_DEFAULT_HEIGHT = 680;
-const COPY_EDIT_MAX_CHARS = 2 * 1024 * 1024;
-const COPY_EDIT_DRAFTS_PATH = path.join(app.getPath('userData'), 'copy-edit-drafts.json');
-const COPY_EDIT_MAX_DRAFTS = 50;
-const COPY_EDIT_MAX_PATCHES = 5000;
-const SETTINGS_PATH = path.join(app.getPath('userData'), 'settings.json');
-const MESSAGE_SOUND_IDS = ['日历铃声.mp3', '明亮音调.mp3', '水滴音.mp3'];
-
-function normalizeMessageSoundId(value) {
-  const id = String(value || '').trim();
-  return MESSAGE_SOUND_IDS.includes(id) ? id : MESSAGE_SOUND_IDS[0];
-}
+const auxWindows = createAuxWindowsFeature({
+  safeSendTo,
+  centerAuxiliaryWindowOnParent,
+  presentWindow,
+  showMainWindow,
+  isSafeExternalHttpUrl,
+  openExternal,
+  sendToMainRenderer,
+  createAuxiliaryModalWindow,
+  getMainWindow: () => mainWindow,
+  app,
+});
+const exportForward = createExportAndForwardFeature({
+  ensureGateway,
+  shellSessionKeyForAgent,
+  sendFieldsForSession,
+  formatGatewayError,
+  debugEvent,
+  broadcastToRenderers,
+  path,
+  app,
+  dialog,
+  getAuthorizedMainWindow,
+  getAuthorizedHistoryWindow: (event) => auxWindows.getAuthorizedHistoryWindow(event),
+  getAuthorizedMaintainingWindow,
+  forbiddenSenderResult,
+});
+exportForward.registerIpc(ipcMain);
+const {
+  dedupeAgentEntries,
+  isForwardAlreadySent,
+  dedupeForwardHistoryMessages,
+  pendingForwardRuns,
+  finishForwardRun,
+  meetingForwardDone,
+  forwardMessageToAgents,
+} = exportForward;
+const getAuthorizedHistoryWindow = auxWindows.getAuthorizedHistoryWindow;
+const getAuthorizedCopyEditWindow = auxWindows.getAuthorizedCopyEditWindow;
+const getAuthorizedUpdateWindow = auxWindows.getAuthorizedUpdateWindow;
+const openHistoryWindow = auxWindows.openHistoryWindow;
+const closeHistoryWindow = auxWindows.closeHistoryWindow;
+const openCopyEditWindow = auxWindows.openCopyEditWindow;
+const openAbout = auxWindows.openAbout;
+const openUpdate = auxWindows.openUpdate;
+const sanitizeCopyEditPayload = auxWindows.sanitizeCopyEditPayload;
+const sanitizeCopyEditDraft = auxWindows.sanitizeCopyEditDraft;
+const loadCopyEditDrafts = auxWindows.loadCopyEditDrafts;
+const writeCopyEditDrafts = auxWindows.writeCopyEditDrafts;
+const copyEditDraftSummaries = auxWindows.copyEditDraftSummaries;
+const removeCopyEditDraft = auxWindows.removeCopyEditDraft;
+const closeCopyEditWindowSoon = auxWindows.closeCopyEditWindowSoon;
+const COPY_EDIT_MAX_CHARS = auxWindows.COPY_EDIT_MAX_CHARS;
+const COPY_EDIT_MAX_DRAFTS = auxWindows.COPY_EDIT_MAX_DRAFTS;
+const composerWindows = createComposerWindowFeature({
+  getMainWindow: () => mainWindow,
+  isAppQuitting: () => isQuitting,
+  getAuthorizedMainWindow,
+  forbiddenSenderResult,
+  app,
+});
+composerWindows.registerIpc(ipcMain);
+const raiseComposerAboveChat = composerWindows.raiseComposerAboveChat;
+const liftComposerOnce = composerWindows.liftComposerOnce;
+const applyComposerVisibility = composerWindows.applyComposerVisibility;
+const discardCrashedComposerWindow = composerWindows.discardCrashedComposerWindow;
+const adoptComposerWindow = composerWindows.adoptComposerWindow;
+const composerWindowOpenResponse = composerWindows.composerWindowOpenResponse;
 
 // 单实例锁：避免用户多次点击 .app 启动多个进程
 if (process.env.QIZI_DEVTOOLS_PORT) {
@@ -1327,221 +1105,22 @@ async function enrichAgentEntry(client, agent, meta = {}) {
   return entry;
 }
 
-function normalizeSendShortcut(value) {
-  const raw = String(value || '').trim();
-  if (!raw) return 'Enter';
-  const parts = raw.split('+').map((part) => part.trim()).filter(Boolean);
-  if (!parts.length) return 'Enter';
-  const keyRaw = parts[parts.length - 1];
-  let key = '';
-  if (keyRaw.toLowerCase() === 'enter') key = 'Enter';
-  else if (/^[a-z]$/i.test(keyRaw)) key = keyRaw.toUpperCase();
-  else if (/^[0-9]$/.test(keyRaw)) key = keyRaw;
-  else if (/^f([1-9]|1[0-2])$/i.test(keyRaw)) key = keyRaw.toUpperCase();
-  if (!key) return 'Enter';
-  const modMap = {
-    ctrl: 'Ctrl',
-    control: 'Ctrl',
-    alt: 'Alt',
-    option: 'Alt',
-    shift: 'Shift',
-    meta: 'Meta',
-    cmd: 'Meta',
-    command: 'Meta',
-  };
-  const mods = [];
-  for (const part of parts.slice(0, -1)) {
-    const mapped = modMap[part.toLowerCase()];
-    if (!mapped || mods.includes(mapped)) return 'Enter';
-    mods.push(mapped);
-  }
-  if (key !== 'Enter' && !mods.some((mod) => mod === 'Ctrl' || mod === 'Alt' || mod === 'Meta')) {
-    return 'Enter';
-  }
-  const order = ['Meta', 'Ctrl', 'Alt', 'Shift'];
-  return [...order.filter((mod) => mods.includes(mod)), key].join('+');
-}
-
-function normalizeAutoHandoffThreshold(value) {
-  const num = Math.round(Number(value));
-  if (!Number.isFinite(num)) return 75;
-  return Math.max(50, Math.min(95, num));
-}
-
-function loadShellSettings() {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8'));
-    return {
-      wsUrl: typeof parsed.wsUrl === 'string' ? parsed.wsUrl.trim() : undefined,
-      token: typeof parsed.token === 'string' ? parsed.token.trim() : undefined,
-      launchAtLogin: parsed.launchAtLogin === true,
-      showMainOnLaunch: parsed.showMainOnLaunch !== false,
-      messageSoundEnabled: parsed.messageSoundEnabled === true,
-      messageSoundId: normalizeMessageSoundId(parsed.messageSoundId),
-      conciseMessages: parsed.conciseMessages !== false,
-      autoHandoffEnabled: parsed.autoHandoffEnabled !== false,
-      autoHandoffThreshold: normalizeAutoHandoffThreshold(parsed.autoHandoffThreshold),
-      sendShortcut: normalizeSendShortcut(parsed.sendShortcut),
-      tokenless: parsed.tokenless === true,
-      debugMode: normalizeDebugMode(parsed.debugMode),
-    };
-  } catch {
-    return {};
-  }
-}
-
-function saveShellSettings(next) {
-  const current = loadShellSettings();
-  const hasDebugMode = Object.prototype.hasOwnProperty.call(next || {}, 'debugMode');
-  const nextDebugMode = hasDebugMode ? next.debugMode : current.debugMode;
-  const merged = {
-    wsUrl: typeof next.wsUrl === 'string' ? next.wsUrl.trim().replace(/\/$/, '') : current.wsUrl,
-    token: typeof next.token === 'string' && next.token.trim()
-      ? next.token.trim()
-      : current.token,
-    launchAtLogin: next.launchAtLogin == null ? current.launchAtLogin === true : next.launchAtLogin === true,
-    showMainOnLaunch: next.showMainOnLaunch == null ? current.showMainOnLaunch !== false : next.showMainOnLaunch !== false,
-    messageSoundEnabled: next.messageSoundEnabled == null
-      ? current.messageSoundEnabled === true
-      : next.messageSoundEnabled === true,
-    messageSoundId: next.messageSoundId == null
-      ? normalizeMessageSoundId(current.messageSoundId)
-      : normalizeMessageSoundId(next.messageSoundId),
-    conciseMessages: next.conciseMessages == null
-      ? current.conciseMessages !== false
-      : next.conciseMessages !== false,
-    autoHandoffEnabled: next.autoHandoffEnabled == null
-      ? current.autoHandoffEnabled !== false
-      : next.autoHandoffEnabled !== false,
-    autoHandoffThreshold: next.autoHandoffThreshold == null
-      ? normalizeAutoHandoffThreshold(current.autoHandoffThreshold)
-      : normalizeAutoHandoffThreshold(next.autoHandoffThreshold),
-    sendShortcut: next.sendShortcut == null
-      ? normalizeSendShortcut(current.sendShortcut)
-      : normalizeSendShortcut(next.sendShortcut),
-    tokenless: next.tokenless == null ? current.tokenless === true : next.tokenless === true,
-    debugMode: normalizeDebugMode(nextDebugMode),
-  };
-  if (!merged.wsUrl) delete merged.wsUrl;
-  if (!merged.token) delete merged.token;
-  if (!merged.tokenless) delete merged.tokenless;
-  if (!merged.debugMode) delete merged.debugMode;
-  fs.mkdirSync(path.dirname(SETTINGS_PATH), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(SETTINGS_PATH, JSON.stringify(merged, null, 2), { encoding: 'utf8', mode: 0o600 });
-  if (process.platform === 'darwin') {
-    app.setLoginItemSettings({
-      openAtLogin: merged.launchAtLogin === true,
-      openAsHidden: merged.showMainOnLaunch === false,
-    });
-  }
-  openClawConfigCache = null;
-  return merged;
-}
-
-function applyRuntimeDebugMode(mode, { persist = false } = {}) {
-  const normalized = normalizeDebugMode(mode);
-  if (ENV_DEBUG_MODE) {
-    runtimeDebugMode = ENV_DEBUG_MODE;
-    return { ok: true, mode: runtimeDebugMode, source: 'env' };
-  }
-  runtimeDebugMode = normalized;
-  if (persist) {
-    saveShellSettings({ debugMode: normalized });
-  }
-  return { ok: true, mode: runtimeDebugMode, source: 'settings' };
-}
-
-function initRuntimeDebugMode() {
-  if (ENV_DEBUG_MODE) {
-    runtimeDebugMode = ENV_DEBUG_MODE;
-    return;
-  }
-  const shell = loadShellSettings();
-  runtimeDebugMode = normalizeDebugMode(shell.debugMode);
-}
-
-function resolveGatewayConfigSource(shell = loadShellSettings()) {
-  const tokenless = shell.tokenless === true;
-  if (process.env.OPENCLAW_GATEWAY_URL || (!tokenless && process.env.OPENCLAW_GATEWAY_TOKEN)) {
-    return 'environment';
-  }
-  if (shell.wsUrl || shell.token || tokenless) return 'shell';
-  return 'unset';
-}
-
-function loadOpenClawConfig() {
-  const shell = loadShellSettings();
-  const tokenless = shell.tokenless === true;
-  const cacheKey = `${shell.wsUrl || ''}\0${shell.token || ''}\0${tokenless ? '1' : '0'}`;
-  if (openClawConfigCache && openClawConfigCache.__cacheKey === cacheKey) {
-    return openClawConfigCache;
-  }
-  const wsUrl = (process.env.OPENCLAW_GATEWAY_URL || shell.wsUrl || '').trim().replace(/\/$/, '');
-  const token = tokenless ? undefined : (process.env.OPENCLAW_GATEWAY_TOKEN || shell.token);
-  openClawConfigCache = {
-    token,
-    wsUrl,
-    tokenless,
-    source: resolveGatewayConfigSource(shell),
-    __cacheKey: cacheKey,
-  };
-  return openClawConfigCache;
-}
-
-function getSettingsSnapshot() {
-  const shell = loadShellSettings();
-  const effective = loadOpenClawConfig();
-  return {
-    wsUrl: shell.wsUrl || '',
-    tokenSet: Boolean(shell.token || process.env.OPENCLAW_GATEWAY_TOKEN),
-    tokenless: shell.tokenless === true,
-    source: effective.source,
-    shellSettingsPath: SETTINGS_PATH,
-    launchAtLogin: shell.launchAtLogin === true,
-    showMainOnLaunch: shell.showMainOnLaunch !== false,
-    messageSoundEnabled: shell.messageSoundEnabled === true,
-    messageSoundId: normalizeMessageSoundId(shell.messageSoundId),
-    conciseMessages: shell.conciseMessages !== false,
-    autoHandoffEnabled: shell.autoHandoffEnabled !== false,
-    autoHandoffThreshold: normalizeAutoHandoffThreshold(shell.autoHandoffThreshold),
-    sendShortcut: normalizeSendShortcut(shell.sendShortcut),
-    debugMode: getRuntimeDebugMode(),
-    debugModeSource: ENV_DEBUG_MODE ? 'env' : 'settings',
-    envOverrides: Boolean(
-      process.env.OPENCLAW_GATEWAY_URL
-      || (!shell.tokenless && process.env.OPENCLAW_GATEWAY_TOKEN),
-    ),
-  };
-}
-
-async function testGatewaySettings({ wsUrl, token, tokenless }) {
-  const url = (wsUrl || '').trim().replace(/\/$/, '');
-  if (!url) {
-    return { ok: false, error: 'Gateway地址错误' };
-  }
-  const skipToken = tokenless === true;
-  const shell = loadShellSettings();
-  const authToken = skipToken
-    ? ''
-    : (token || process.env.OPENCLAW_GATEWAY_TOKEN || shell.token);
-  if (!skipToken && !authToken) {
-    return { ok: false, error: 'Gateway可访问，但Token错误' };
-  }
-  const client = new GatewayWsClient({
-    url,
-    token: skipToken ? undefined : authToken,
-    clientVersion: '0.1.0',
-  });
-  try {
-    client.start();
-    await client.waitForConnect();
-    client.stop();
-    return { ok: true, wsUrl: url };
-  } catch (err) {
-    client.stop();
-    return { ok: false, error: formatTestConnectionError(err) };
-  }
-}
+const {
+  normalizeDebugMode,
+  getRuntimeDebugMode,
+  ENV_DEBUG_MODE,
+  loadShellSettings,
+  saveShellSettings,
+  applyRuntimeDebugMode,
+  initRuntimeDebugMode,
+  loadOpenClawConfig,
+  getSettingsSnapshot,
+  testGatewaySettings,
+} = createSettingsFeature({
+  app,
+  GatewayWsClient,
+  formatTestConnectionError: (err) => formatTestConnectionError(err),
+});
 
 function restartGatewayAfterSettings() {
   stopGateway();
@@ -1620,408 +1199,8 @@ function getAuthorizedMeetingHelpWindow(event) {
   return meetingHelpWindow;
 }
 
-function getAuthorizedHistoryWindow(event) {
-  if (!historyWindow || historyWindow.isDestroyed()) return null;
-  const win = BrowserWindow.fromWebContents(event.sender);
-  if (win !== historyWindow) return null;
-  return historyWindow;
-}
 
-async function readLocalMessagesFromMainWindow(sessionKey) {
-  const key = String(sessionKey || '').trim();
-  if (!key || !mainWindow || mainWindow.isDestroyed()) return [];
-  const safeKey = JSON.stringify(key);
-  try {
-    const messages = await mainWindow.webContents.executeJavaScript(`(() => {
-      if (typeof window.qiziExportHistoryArchive === 'function') {
-        return window.qiziExportHistoryArchive(${safeKey});
-      }
-      const STORAGE_PREFIX = 'qizi-shell-messages:';
-      const LEGACY_STORAGE_KEY = 'qizi-shell-messages';
-      const sessionKey = ${safeKey};
-      const storageKey = STORAGE_PREFIX + sessionKey;
-      let raw = localStorage.getItem(storageKey);
-      if (!raw && sessionKey.endsWith(':main')) {
-        raw = localStorage.getItem(LEGACY_STORAGE_KEY);
-      }
-      if (!raw) return [];
-      try {
-        const parsed = JSON.parse(raw);
-        return Array.isArray(parsed) ? parsed : [];
-      } catch {
-        return [];
-      }
-    })()`, true);
-    if (Array.isArray(messages) && messages.length > 0) return messages;
-  } catch {
-    // 主窗口还没把归档放进内存时，直接读磁盘
-  }
-  return messageArchive.read(key);
-}
 
-function closeHistoryWindow() {
-  if (historyWindow && !historyWindow.isDestroyed()) {
-    historyWindow.close();
-  }
-  historyWindow = null;
-  historyWindowContext = null;
-}
-
-function loadHistoryWindowState() {
-  const fallback = {
-    width: HISTORY_DEFAULT_WIDTH,
-    height: HISTORY_DEFAULT_HEIGHT,
-    x: null,
-    y: null,
-  };
-  try {
-    const saved = JSON.parse(fs.readFileSync(HISTORY_STATE_PATH, 'utf8'));
-    const width = Math.max(HISTORY_MIN_WIDTH, Math.min(2400, Number(saved.width) || fallback.width));
-    const height = Math.max(HISTORY_MIN_HEIGHT, Math.min(1600, Number(saved.height) || fallback.height));
-    const x = Number(saved.x);
-    const y = Number(saved.y);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return { width, height, x: null, y: null };
-    const visible = screen.getAllDisplays().some((display) => {
-      const area = display.workArea;
-      return x < area.x + area.width - 80
-        && x + width > area.x + 80
-        && y < area.y + area.height - 40
-        && y + 48 > area.y;
-    });
-    if (!visible) return { width, height, x: null, y: null };
-    return { width, height, x, y };
-  } catch {
-    return fallback;
-  }
-}
-
-function saveHistoryWindowState() {
-  if (!historyWindow || historyWindow.isDestroyed()) return;
-  try {
-    const bounds = historyWindow.getBounds();
-    fs.writeFileSync(HISTORY_STATE_PATH, JSON.stringify({
-      x: bounds.x,
-      y: bounds.y,
-      width: bounds.width,
-      height: bounds.height,
-    }));
-  } catch {
-    // non-fatal
-  }
-}
-
-function openHistoryWindow(context) {
-  historyWindowContext = context || {};
-  const title = `${historyWindowContext.agentLabel || 'Agent'} · 历史消息`;
-
-  if (historyWindow && !historyWindow.isDestroyed()) {
-    historyWindow.setTitle(title);
-    safeSendTo(historyWindow.webContents, 'openclaw:history:refresh', historyWindowContext);
-    historyWindow.show();
-    historyWindow.focus();
-    return;
-  }
-
-  const state = loadHistoryWindowState();
-  const options = {
-    width: state.width,
-    height: state.height,
-    minWidth: HISTORY_MIN_WIDTH,
-    minHeight: HISTORY_MIN_HEIGHT,
-    title,
-    backgroundColor: '#eceff1',
-    show: false,
-    webPreferences: {
-      preload: path.join(__dirname, 'history-preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
-  };
-  if (state.x != null && state.y != null) {
-    options.x = state.x;
-    options.y = state.y;
-  }
-  const mainRef = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
-  historyWindow = new BrowserWindow(options);
-  historyWindow.setMenu(null);
-  historyWindow.on('resize', saveHistoryWindowState);
-  historyWindow.on('move', saveHistoryWindowState);
-  historyWindow.on('close', saveHistoryWindowState);
-  historyWindow.once('ready-to-show', () => {
-    if (state.x == null && mainRef && !mainRef.isDestroyed()) {
-      centerAuxiliaryWindowOnParent(historyWindow, mainRef);
-    }
-    historyWindow.show();
-    historyWindow.focus();
-  });
-  historyWindow.loadFile(path.join(__dirname, 'history.html'));
-  historyWindow.on('closed', () => {
-    historyWindow = null;
-    historyWindowContext = null;
-  });
-}
-
-function loadCopyEditWindowState() {
-  const fallback = {
-    width: COPY_EDIT_DEFAULT_WIDTH,
-    height: COPY_EDIT_DEFAULT_HEIGHT,
-    x: null,
-    y: null,
-  };
-  try {
-    const saved = JSON.parse(fs.readFileSync(COPY_EDIT_STATE_PATH, 'utf8'));
-    const width = Math.max(COPY_EDIT_MIN_WIDTH, Math.min(2400, Number(saved.width) || fallback.width));
-    const height = Math.max(COPY_EDIT_MIN_HEIGHT, Math.min(1600, Number(saved.height) || fallback.height));
-    const x = Number(saved.x);
-    const y = Number(saved.y);
-    if (!Number.isFinite(x) || !Number.isFinite(y)) return { width, height, x: null, y: null };
-    const visible = screen.getAllDisplays().some((display) => {
-      const area = display.workArea;
-      return x < area.x + area.width - 80
-        && x + width > area.x + 80
-        && y < area.y + area.height - 40
-        && y + 48 > area.y;
-    });
-    if (!visible) return { width, height, x: null, y: null };
-    return { width, height, x, y };
-  } catch {
-    return fallback;
-  }
-}
-
-function saveCopyEditWindowState() {
-  if (!copyEditWindow || copyEditWindow.isDestroyed()) return;
-  try {
-    const bounds = copyEditWindow.getBounds();
-    fs.writeFileSync(COPY_EDIT_STATE_PATH, JSON.stringify({
-      x: bounds.x,
-      y: bounds.y,
-      width: bounds.width,
-      height: bounds.height,
-    }));
-  } catch {
-    // non-fatal
-  }
-}
-
-function sanitizeCopyEditPayload(payload, extra) {
-  const source = payload && typeof payload === 'object' ? payload : {};
-  const text = typeof source.text === 'string' ? source.text : '';
-  if (!text.trim() || text.length > COPY_EDIT_MAX_CHARS) return null;
-  const sessionSource = extra && typeof extra.sessionKey === 'string' ? extra.sessionKey : source.sessionKey;
-  const labelSource = extra && typeof extra.agentLabel === 'string' ? extra.agentLabel : source.agentLabel;
-  return {
-    text,
-    sessionKey: typeof sessionSource === 'string' ? sessionSource.slice(0, 300) : '',
-    agentLabel: typeof labelSource === 'string' ? labelSource.trim().slice(0, 80) : '',
-  };
-}
-
-let copyEditDraftsCache = null;
-
-function loadCopyEditDrafts() {
-  if (copyEditDraftsCache) return copyEditDraftsCache;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(COPY_EDIT_DRAFTS_PATH, 'utf8'));
-    copyEditDraftsCache = Array.isArray(parsed) ? parsed.filter((draft) => draft && typeof draft.id === 'string') : [];
-  } catch {
-    copyEditDraftsCache = [];
-  }
-  return copyEditDraftsCache;
-}
-
-function writeCopyEditDrafts(drafts) {
-  copyEditDraftsCache = drafts;
-  try {
-    fs.writeFileSync(COPY_EDIT_DRAFTS_PATH, JSON.stringify(drafts));
-  } catch (err) {
-    console.warn('[qizi] save copy-edit drafts failed:', err.message);
-  }
-  sendToMainRenderer('copy-edit:drafts-changed', copyEditDraftSummaries());
-}
-
-function copyEditDraftSummaries() {
-  return loadCopyEditDrafts().map((draft) => ({
-    id: draft.id,
-    sessionKey: draft.sessionKey,
-    savedAt: draft.savedAt,
-    preview: draft.preview,
-  }));
-}
-
-function sanitizeCopyEditDraft(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const originalText = typeof raw.originalText === 'string' ? raw.originalText : '';
-  const baseText = typeof raw.baseText === 'string' ? raw.baseText : '';
-  if (originalText.length > COPY_EDIT_MAX_CHARS || baseText.length > COPY_EDIT_MAX_CHARS) return null;
-  if (!Array.isArray(raw.patches) || raw.patches.length > COPY_EDIT_MAX_PATCHES) return null;
-  let patches;
-  try {
-    const encoded = JSON.stringify(raw.patches);
-    if (encoded.length > COPY_EDIT_MAX_CHARS * 2) return null;
-    patches = JSON.parse(encoded);
-  } catch {
-    return null;
-  }
-  const id = typeof raw.id === 'string' && /^draft_[a-z0-9]{1,40}$/.test(raw.id)
-    ? raw.id
-    : `draft_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-  return {
-    id,
-    sessionKey: typeof raw.sessionKey === 'string' ? raw.sessionKey.slice(0, 300) : '',
-    agentLabel: typeof raw.agentLabel === 'string' ? raw.agentLabel.trim().slice(0, 80) : '',
-    originalText,
-    baseText,
-    patches,
-    postscript: typeof raw.postscript === 'string' ? raw.postscript.trim().slice(0, COPY_EDIT_MAX_CHARS) : '',
-    preview: typeof raw.preview === 'string' ? raw.preview.replace(/\s+/g, ' ').trim().slice(0, 120) : '',
-    savedAt: Date.now(),
-  };
-}
-
-function removeCopyEditDraft(id) {
-  if (!id) return false;
-  const drafts = loadCopyEditDrafts();
-  const next = drafts.filter((draft) => draft.id !== id);
-  if (next.length === drafts.length) return false;
-  writeCopyEditDrafts(next);
-  return true;
-}
-
-function closeCopyEditWindowSoon() {
-  copyEditClosing = true;
-  setTimeout(() => {
-    if (copyEditWindow && !copyEditWindow.isDestroyed()) copyEditWindow.close();
-  }, 0);
-}
-
-function requestCopyEditCloseAction(win, action) {
-  return new Promise((resolve) => {
-    if (copyEditCloseWait) copyEditCloseWait(false);
-    const timer = setTimeout(() => {
-      if (copyEditCloseWait !== finish) return;
-      copyEditCloseWait = null;
-      resolve(false);
-    }, 20000);
-    const finish = (ok) => {
-      clearTimeout(timer);
-      resolve(ok === true);
-    };
-    copyEditCloseWait = finish;
-    win.webContents.send('copy-edit:close-action', action);
-  });
-}
-
-async function confirmCopyEditClose(win) {
-  if (!win || win.isDestroyed() || copyEditClosing || copyEditClosePrompt) return;
-  if (!copyEditDirty) {
-    copyEditClosing = true;
-    win.close();
-    return;
-  }
-  copyEditClosePrompt = true;
-  try {
-    win.show();
-    const { response } = await dialog.showMessageBox(win, {
-      type: 'question',
-      buttons: ['暂存修改', '放弃修改', '取消'],
-      defaultId: 0,
-      cancelId: 2,
-      noLink: true,
-      message: '这些修改还没处理完。',
-      detail: '要先暂存再关闭吗？',
-    });
-    if (win.isDestroyed() || response === 2) return;
-    const ok = await requestCopyEditCloseAction(win, response === 0 ? 'stash' : 'discard');
-    if (!ok && !win.isDestroyed()) return;
-  } catch {
-    copyEditDirty = false;
-    copyEditClosing = true;
-    if (!win.isDestroyed()) win.destroy();
-  } finally {
-    copyEditClosePrompt = false;
-  }
-}
-
-function getAuthorizedCopyEditWindow(event) {
-  if (!copyEditWindow || copyEditWindow.isDestroyed()) return null;
-  const win = BrowserWindow.fromWebContents(event.sender);
-  if (win !== copyEditWindow) return null;
-  return copyEditWindow;
-}
-
-function openCopyEditWindow(payload) {
-  copyEditPayload = payload;
-  const title = payload.agentLabel ? `文案修订 · ${payload.agentLabel}` : '文案修订';
-  if (copyEditWindow && !copyEditWindow.isDestroyed()) {
-    copyEditWindow.setTitle(title);
-    safeSendTo(copyEditWindow.webContents, 'copy-edit:load', copyEditPayload);
-    copyEditWindow.show();
-    copyEditWindow.focus();
-    return { ok: true };
-  }
-
-  const state = loadCopyEditWindowState();
-  const options = {
-    width: state.width,
-    height: state.height,
-    minWidth: COPY_EDIT_MIN_WIDTH,
-    minHeight: COPY_EDIT_MIN_HEIGHT,
-    title,
-    backgroundColor: '#f2f2f2',
-    show: false,
-    webPreferences: {
-      preload: path.join(__dirname, 'copy-edit-preload.js'),
-      contextIsolation: true,
-      nodeIntegration: false,
-    },
-  };
-  if (state.x != null && state.y != null) {
-    options.x = state.x;
-    options.y = state.y;
-  }
-  const mainRef = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
-  copyEditDirty = false;
-  copyEditClosing = false;
-  copyEditClosePrompt = false;
-  copyEditWindow = new BrowserWindow(options);
-  copyEditWindow.setMenu(null);
-  copyEditWindow.on('resize', saveCopyEditWindowState);
-  copyEditWindow.on('move', saveCopyEditWindowState);
-  copyEditWindow.on('close', (event) => {
-    saveCopyEditWindowState();
-    if (!copyEditWindow || copyEditWindow.isDestroyed()) return;
-    if (copyEditClosing || !copyEditDirty) return;
-    if (copyEditClosePrompt) {
-      copyEditDirty = false;
-      copyEditClosing = true;
-      copyEditWindow.destroy();
-      return;
-    }
-    event.preventDefault();
-    void confirmCopyEditClose(copyEditWindow);
-  });
-  copyEditWindow.once('ready-to-show', () => {
-    if (state.x == null && mainRef && !mainRef.isDestroyed()) {
-      centerAuxiliaryWindowOnParent(copyEditWindow, mainRef);
-    }
-    copyEditWindow.show();
-    copyEditWindow.focus();
-  });
-  copyEditWindow.loadFile(path.join(__dirname, 'copy-edit.html'));
-  copyEditWindow.on('closed', () => {
-    copyEditWindow = null;
-    copyEditClosing = false;
-    copyEditDirty = false;
-    copyEditClosePrompt = false;
-    if (copyEditCloseWait) {
-      const wait = copyEditCloseWait;
-      copyEditCloseWait = null;
-      wait(false);
-    }
-  });
-  return { ok: true };
-}
 
 const AGENT_FILES_MIN_WIDTH = 480;
 const AGENT_FILES_MIN_HEIGHT = 560;
@@ -2322,67 +1501,6 @@ function openMeetingHelp() {
   });
 }
 
-function openAbout() {
-  if (aboutWindow && !aboutWindow.isDestroyed()) {
-    showMainWindow();
-    presentWindow(aboutWindow, { dock: false });
-    return;
-  }
-  const { version } = require('./package.json');
-  aboutWindow = createAuxiliaryModalWindow({
-    width: 360,
-    height: 440,
-    title: 'About QiziShell',
-    backgroundColor: '#1a2421',
-    ...(process.platform === 'darwin' ? {
-      titleBarStyle: 'hidden',
-      trafficLightPosition: { x: 12, y: 14 },
-    } : {}),
-  });
-  aboutWindow.loadFile(path.join(__dirname, 'about.html'), {
-    query: { version },
-  });
-  aboutWindow.on('closed', () => {
-    aboutWindow = null;
-  });
-}
-
-function getAuthorizedUpdateWindow(event) {
-  if (!updateWindow || updateWindow.isDestroyed()) return null;
-  const win = BrowserWindow.fromWebContents(event.sender);
-  if (win !== updateWindow) return null;
-  return updateWindow;
-}
-
-function openUpdate() {
-  if (updateWindow && !updateWindow.isDestroyed()) {
-    showMainWindow();
-    presentWindow(updateWindow, { dock: false });
-    safeSendTo(updateWindow.webContents, 'qizi-update:recheck');
-    return;
-  }
-  const { version } = require('./package.json');
-  updateWindow = createAuxiliaryModalWindow({
-    width: 400,
-    height: 580,
-    title: 'Update QiziShell',
-    backgroundColor: '#1a2421',
-    ...(process.platform === 'darwin' ? {
-      titleBarStyle: 'hidden',
-      trafficLightPosition: { x: 12, y: 14 },
-    } : {}),
-    webPreferences: {
-      preload: path.join(__dirname, 'update-preload.js'),
-    },
-  });
-  updateWindow.loadFile(path.join(__dirname, 'update.html'), {
-    query: { version },
-  });
-  updateWindow.on('closed', () => {
-    updateWindow = null;
-    pendingUpdateInfo = null;
-  });
-}
 
 function gatewayWsUrlToControlHttpUrl(wsUrl) {
   const trimmed = String(wsUrl || '').trim();
@@ -2665,376 +1783,32 @@ function broadcastToRenderers(channel, payload) {
   }
 }
 
-function parseImageMarkersFromText(text) {
-  const imageRegex = /\[image:(data:image\/[a-zA-Z0-9+.-]+;base64,[A-Za-z0-9+/=]+)\]/g;
-  const images = [];
-  const plainText = String(text || '')
-    .replace(imageRegex, (_m, dataUrl) => {
-      images.push(dataUrl);
-      return '';
-    })
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-  return { text: plainText, images };
-}
-
-function isVisibleAssistantTextBlock(block) {
-  if (!block || typeof block !== 'object') return true;
-  if (block.type !== 'text') return false;
-  const phase = block.textSignature?.phase ?? block.phase;
-  if (!phase) return true;
-  const p = String(phase).toLowerCase();
-  return p !== 'commentary' && p !== 'thinking' && p !== 'reasoning';
-}
-
-function extractMessageParts(message) {
-  if (!message) return { text: '', images: [] };
-  if (typeof message === 'string') {
-    const parsed = parseImageMarkersFromText(message);
-    return { text: parsed.text, images: parsed.images };
-  }
-  if (typeof message.content === 'string') {
-    const parsed = parseImageMarkersFromText(message.content);
-    return { text: parsed.text, images: parsed.images };
-  }
-  if (Array.isArray(message.content)) {
-    const images = [];
-    const textParts = [];
-    for (const block of message.content) {
-      if (typeof block === 'string') {
-        textParts.push(block);
-        continue;
-      }
-      if (block?.type === 'text' && typeof block.text === 'string') {
-        if (isVisibleAssistantTextBlock(block)) textParts.push(block.text);
-        continue;
-      }
-      if (block?.type === 'image' && block.source?.data) {
-        const mime = block.source.media_type || block.mimeType || 'image/png';
-        images.push(`data:${mime};base64,${block.source.data}`);
-        continue;
-      }
-      if (block?.type === 'image_url' && block.image_url?.url) {
-        images.push(block.image_url.url);
-      }
-    }
-    const joined = textParts.filter(Boolean).join('\n').trim();
-    const parsed = parseImageMarkersFromText(joined);
-    return {
-      text: parsed.text,
-      images: [...images, ...parsed.images],
-    };
-  }
-  return { text: '', images: [] };
-}
-
-function extractMessageText(message) {
-  return extractMessageParts(message).text;
-}
-
-function extractOpenClawFileMeta(message) {
-  if (!message || typeof message !== 'object') return [];
-  const paths = Array.isArray(message.MediaPaths)
-    ? message.MediaPaths
-    : (message.MediaPath ? [message.MediaPath] : []);
-  const types = Array.isArray(message.MediaTypes)
-    ? message.MediaTypes
-    : (message.MediaType ? [message.MediaType] : []);
-  if (!paths.length) return [];
-  return paths.map((filePath, index) => ({
-    name: path.basename(String(filePath)),
-    mimeType: types[index] || 'application/octet-stream',
-  }));
-}
-
-function normalizeHistoryRole(role) {
-  if (typeof role !== 'string') return '';
-  return role.trim().toLowerCase().replace(/-/g, '_');
-}
-
-function isToolHistoryRole(role) {
-  const flat = normalizeHistoryRole(role).replace(/_/g, '');
-  return flat === 'tool' || flat === 'toolresult' || flat === 'function';
-}
-
-function isToolHistoryMessage(message) {
-  if (!message || typeof message !== 'object') return false;
-  const role = normalizeHistoryRole(message.role ?? message.who);
-  if (isToolHistoryRole(role)) return true;
-  if (role === 'user' || role === 'assistant' || role === 'me' || role === 'them') {
-    return false;
-  }
-  if (message.toolCallId || message.tool_call_id) return true;
-  if (message.toolName || message.tool_name) return true;
-  return false;
-}
-
-function looksLikeLeakedToolPayloadText(text) {
-  const raw = String(text || '').trim();
-  if (!raw || raw.length < 40) return false;
-  if (raw.includes('<<<EXTERNAL_UNTRUSTED_CONTENT')) return true;
-  if (!raw.startsWith('{')) return false;
-  try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-    const ext = parsed.externalContent;
-    if (ext && typeof ext === 'object') {
-      const source = ext.source;
-      if (source === 'web_search' || source === 'web_fetch') return true;
-    }
-    if ('query' in parsed && Array.isArray(parsed.results) && ('provider' in parsed || 'tookMs' in parsed)) {
-      return true;
-    }
-    if ('url' in parsed && 'fetchedAt' in parsed && ('extractMode' in parsed || typeof parsed.text === 'string')) {
-      return true;
-    }
-  } catch {
-    // not JSON tool payload
-  }
-  return false;
-}
-
-const EXEC_COMPLETION_NOTICE_RE = /^exec (completed|failed) \([a-z0-9_-]{1,64},\s*(?:code -?\d+|signal [^)]+)\)/i;
-
-function isExecCompletionNoticeText(text) {
-  const raw = String(text || '').trim();
-  if (!raw) return false;
-  const visible = stripLeadingEnvelopeTimestamp(stripSenderUntrustedMetadata(raw)).trim();
-  return EXEC_COMPLETION_NOTICE_RE.test(visible) || EXEC_COMPLETION_NOTICE_RE.test(raw);
-}
-
-function isConciseMessagesEnabled() {
-  return loadShellSettings().conciseMessages !== false;
-}
-
-function deliveryMirrorModelName(model) {
-  if (typeof model === 'string') return model.trim().toLowerCase();
-  if (model && typeof model === 'object') {
-    return String(model.id || model.name || model.model || '').trim().toLowerCase();
-  }
-  return '';
-}
-
-/** 官方识别：provider=openclaw 且 model 为 delivery-mirror / gateway-injected，或带 openclawDeliveryMirror。channel-final 是已投递正文的镜像，要留下。 */
-function deliveryMirrorKind(message) {
-  if (!message || typeof message !== 'object') return '';
-  const mirror = message.openclawDeliveryMirror || message.openclaw_delivery_mirror;
-  const kind = mirror && typeof mirror === 'object' ? String(mirror.kind || '').trim() : '';
-  const provider = String(message.provider || '').trim().toLowerCase();
-  const model = deliveryMirrorModelName(message.model);
-  const marked = Boolean(mirror)
-    || (provider === 'openclaw' && (model === 'delivery-mirror' || model === 'gateway-injected'));
-  if (!marked) return '';
-  if (kind) return kind;
-  return model === 'gateway-injected' ? 'gateway-injected' : 'delivery-mirror';
-}
-
-function deliveryMirrorSourceId(message) {
-  const mirror = message?.openclawDeliveryMirror || message?.openclaw_delivery_mirror;
-  if (!mirror || typeof mirror !== 'object') return '';
-  return String(
-    mirror.sourceAssistantMessageId
-    || mirror.source_assistant_message_id
-    || mirror.sourceMessageId
-    || ''
-  ).trim();
-}
-
-/** 精简模式下、画进窗口之前丢掉的行。automation-result 是任务汇报，要留下。 */
-function shouldOmitConciseClientMessage(message) {
-  if (!message || typeof message !== 'object') return false;
-  const role = normalizeHistoryRole(message.role ?? message.who);
-  if (role === 'custom') return true;
-  const provider = String(message.provider || '').trim().toLowerCase();
-  const model = deliveryMirrorModelName(message.model);
-  if (provider === 'openclaw' && model === 'automation-result') return false;
-  if (provider === 'openclaw' && model === 'gateway-injected') return true;
-  const kind = deliveryMirrorKind(message);
-  if (!kind) return false;
-  if (kind === 'channel-final') {
-    // 有 sourceAssistantMessageId：能指到一条原件，是已投递正文的镜像 → 保留
-    // 没有 sourceAssistantMessageId：没有原件可指，就是独立的一行本地通知 → 挡掉
-    if (deliveryMirrorSourceId(message)) return false;
-    return true;
-  }
-  return true;
-}
-
-function shouldOmitConciseClientEvent(payload) {
-  if (!payload || typeof payload !== 'object') return false;
-  return shouldOmitConciseClientMessage(payload) || shouldOmitConciseClientMessage(payload.message);
-}
-
-function isDeliveryMirrorNotice(message) {
-  return shouldOmitConciseClientMessage(message);
-}
-
-function isDeliveryMirrorEvent(payload) {
-  return shouldOmitConciseClientEvent(payload);
-}
-
-function compactStreamText(value) {
-  return String(value || '').replace(/\s+/g, '');
-}
-
-function extractAssistantStreamText(message) {
-  if (!message) return '';
-  if (typeof message === 'string') return message;
-  if (typeof message.content === 'string') return message.content;
-  if (!Array.isArray(message.content)) return extractMessageText(message);
-  let out = '';
-  for (const block of message.content) {
-    const piece = typeof block === 'string'
-      ? block
-      : (block?.type === 'text' && typeof block.text === 'string' && isVisibleAssistantTextBlock(block) ? block.text : '');
-    if (!piece) continue;
-    if (!out) {
-      out = piece;
-      continue;
-    }
-    const left = out[out.length - 1];
-    const right = piece[0];
-    if (left === '\n' || right === '\n' || /\s/.test(left) || /\s/.test(right)) out += piece;
-    else out += piece;
-  }
-  return out;
-}
-
-function nextConciseText(shown, snapshot, deltaText) {
-  const base = String(shown || '');
-  const snap = String(snapshot || '').trim();
-  const delta = String(deltaText || '');
-  if ((snap && looksLikeLeakedToolPayloadText(snap))
-    || (delta && looksLikeLeakedToolPayloadText(delta))) {
-    return base;
-  }
-  const baseC = compactStreamText(base);
-  const snapC = compactStreamText(snap);
-  if (!baseC) {
-    if (delta.trim()) return delta;
-    return snap;
-  }
-  if (snapC && snapC.startsWith(baseC)) return snap;
-  if (delta) {
-    const deltaC = compactStreamText(delta);
-    if (deltaC && baseC.endsWith(deltaC)) return base;
-    return base + delta;
-  }
-  if (snapC && (baseC.endsWith(snapC) || (snapC.length >= 12 && baseC.includes(snapC)))) return base;
-  if (snap) return `${base}\n\n${snap}`;
-  return base;
-}
-
-function commitConciseFinal(shown, finalText) {
-  const base = String(shown || '');
-  const snap = String(finalText || '').trim();
-  if (!snap || looksLikeLeakedToolPayloadText(snap)) return base;
-  const baseC = compactStreamText(base);
-  const snapC = compactStreamText(snap);
-  if (!baseC) return snap;
-  if (snapC.startsWith(baseC)) return snap;
-  if (baseC.endsWith(snapC) || (snapC.length >= 12 && baseC.includes(snapC))) return base;
-  return `${base}\n\n${snap}`;
-}
-
-function conciseTurnPreview(rawMessages) {
-  const list = Array.isArray(rawMessages) ? rawMessages : [];
-  let start = 0;
-  for (let i = list.length - 1; i >= 0; i -= 1) {
-    const role = normalizeHistoryRole(list[i]?.role ?? list[i]?.who);
-    if (role === 'user' || role === 'me') {
-      start = i + 1;
-      break;
-    }
-  }
-  const parts = [];
-  let stopText = '';
-  for (let i = start; i < list.length; i += 1) {
-    const message = list[i];
-    const role = normalizeHistoryRole(message?.role ?? message?.who);
-    if (role !== 'assistant' && role !== 'them') continue;
-    if (isDeliveryMirrorNotice(message)) continue;
-    const text = extractMessageText(message).trim();
-    if (!text || looksLikeLeakedToolPayloadText(text)) continue;
-    const reason = assistantStopReason(message);
-    if (reason === 'stop') {
-      stopText = text;
-      continue;
-    }
-    if (!reason || reason === 'toolUse') {
-      if (parts[parts.length - 1] !== text) parts.push(text);
-    }
-  }
-  if (stopText) return { text: stopText, done: true };
-  return { text: parts.join('\n\n'), done: false };
-}
-
-function assistantStopReason(message) {
-  const reason = message?.stopReason;
-  return typeof reason === 'string' ? reason : '';
-}
-
-/** 精简模式只留正式回复：stopReason 为 stop 且有正文。没有该字段的旧消息保持原样。 */
-function shouldHideConciseAssistant(message) {
-  if (!isConciseMessagesEnabled()) return false;
-  const role = normalizeHistoryRole(message?.role ?? message?.who);
-  if (role !== 'assistant' && role !== 'them') return false;
-  const reason = assistantStopReason(message);
-  if (!reason) return false;
-  if (reason !== 'stop') return true;
-  return !extractMessageText(message).trim();
-}
-
-function shouldHideHistoryMessage(message) {
-  if (isToolHistoryMessage(message)) return true;
-  const role = normalizeHistoryRole(message?.role ?? message?.who);
-  if (role === 'system' && message?.__openclaw?.kind === 'reset') return true;
-  if (isExecCompletionNoticeText(extractMessageText(message))) return true;
-  if (role === 'assistant' || role === 'them' || !role) {
-    if (looksLikeLeakedToolPayloadText(extractMessageText(message))) return true;
-  }
-  if (isConciseMessagesEnabled() && (role === 'assistant' || role === 'them') && isDeliveryMirrorNotice(message)) {
-    return true;
-  }
-  return shouldHideConciseAssistant(message);
-}
-
-function convertHistoryMessages(serverMessages) {
-  if (!Array.isArray(serverMessages)) return [];
-  return serverMessages
-    .filter((m) => !shouldHideHistoryMessage(m))
-    .map((m) => {
-      const role = m?.role || m?.who;
-      const { text, images } = extractMessageParts(m);
-      const files = extractOpenClawFileMeta(m);
-      let resolvedText = text;
-      if (role === 'user') {
-        resolvedText = stripLeadingEnvelopeTimestamp(stripSenderUntrustedMetadata(resolvedText));
-      }
-      if (!resolvedText && m?.errorMessage) {
-        resolvedText = `[错误] ${m.errorMessage}`;
-      }
-      if (!resolvedText && images.length === 0 && files.length === 0) return null;
-      const sent = extractMessageSentTimeFromRaw(m);
-      const displayTime = sent.time
-        ? sent.time.match(/\d{2}:\d{2}/)?.[0] || sent.time
-        : '';
-      const serverId = rawChatHistoryIdentity(m);
-      return {
-        who: role === 'user' ? 'me' : 'them',
-        text: resolvedText,
-        images: images.length > 0 ? images : undefined,
-        files: files.length > 0 ? files : undefined,
-        time: displayTime,
-        sentTime: sent.time || undefined,
-        sentAtMs: sent.sentAtMs ?? undefined,
-        serverId: serverId || undefined,
-        stopReason: assistantStopReason(m) || undefined,
-        streaming: false,
-      };
-    })
-    .filter(Boolean);
-}
+const {
+  extractMessageParts,
+  extractMessageText,
+  extractOpenClawFileMeta,
+  normalizeHistoryRole,
+  looksLikeLeakedToolPayloadText,
+  isConciseMessagesEnabled,
+  isDeliveryMirrorEvent,
+  compactStreamText,
+  extractAssistantStreamText,
+  nextConciseText,
+  commitConciseFinal,
+  conciseTurnPreview,
+  assistantStopReason,
+  shouldHideHistoryMessage,
+  convertHistoryMessages,
+  CHAT_HISTORY_PAGE_LIMIT,
+  invalidateDisplayChatHistory,
+  requestDisplayHistoryPage,
+  loadDisplayChatHistory,
+  presentChatHistory,
+} = createHistoryFeature({
+  loadShellSettings,
+  dedupeForwardHistoryMessages,
+  chatHistoryTextMaxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
+});
 
 function lookupMeetingAgentLabel(agentId, meta) {
   if (!agentId) return 'Agent';
@@ -3635,6 +2409,11 @@ function handleExternalSessionChatEvent(payload, { allowWhileBusy = false } = {}
   run.lastEventAt = Date.now();
 
   const broadcastBase = { sessionKey, gatewayRunId, passive };
+  const publishExternalChat = (payload) => {
+    const text = payload.text || payload.delta || '';
+    if (passive && String(text).trim()) noteExternalSessionChat(sessionKey, text);
+    broadcastToRenderers('openclaw:session-chat', payload);
+  };
 
   if (isConciseMessagesEnabled()) {
     const stopReason = assistantStopReason(payload.message) || assistantStopReason(payload);
@@ -3645,7 +2424,7 @@ function handleExternalSessionChatEvent(payload, { allowWhileBusy = false } = {}
       const view = nextConciseText(run.conciseShown, messageText, deltaText);
       if (view && view !== run.conciseShown) {
         run.conciseShown = view;
-        broadcastToRenderers('openclaw:session-chat', {
+        publishExternalChat( {
           ...broadcastBase,
           state: 'delta',
           delta: view,
@@ -3657,7 +2436,7 @@ function handleExternalSessionChatEvent(payload, { allowWhileBusy = false } = {}
     }
     if (payload.state === 'final' && stopReason === 'stop') {
       const finalText = String(messageText || '').trim();
-      broadcastToRenderers('openclaw:session-chat', {
+      publishExternalChat( {
         ...broadcastBase,
         state: 'final',
         text: finalText,
@@ -3671,7 +2450,7 @@ function handleExternalSessionChatEvent(payload, { allowWhileBusy = false } = {}
       const view = commitConciseFinal(run.conciseShown, messageText);
       if (view) {
         run.conciseShown = view;
-        broadcastToRenderers('openclaw:session-chat', {
+        publishExternalChat( {
           ...broadcastBase,
           state: 'delta',
           delta: view,
@@ -3688,7 +2467,7 @@ function handleExternalSessionChatEvent(payload, { allowWhileBusy = false } = {}
     if (typeof next === 'string' && next !== run.fullText) {
       if (payload.replace === true) {
         run.fullText = next;
-        broadcastToRenderers('openclaw:session-chat', {
+        publishExternalChat( {
           ...broadcastBase,
           state: 'delta',
           delta: next,
@@ -3699,7 +2478,7 @@ function handleExternalSessionChatEvent(payload, { allowWhileBusy = false } = {}
         const delta = next.startsWith(run.fullText) ? next.slice(run.fullText.length) : next;
         run.fullText = next;
         if (delta) {
-          broadcastToRenderers('openclaw:session-chat', {
+          publishExternalChat( {
             ...broadcastBase,
             state: 'delta',
             delta,
@@ -3717,7 +2496,7 @@ function handleExternalSessionChatEvent(payload, { allowWhileBusy = false } = {}
     if (finalText && finalText.length >= run.fullText.length) {
       run.fullText = finalText;
     }
-    broadcastToRenderers('openclaw:session-chat', {
+    publishExternalChat( {
       ...broadcastBase,
       state: 'final',
       text: run.fullText,
@@ -3728,7 +2507,7 @@ function handleExternalSessionChatEvent(payload, { allowWhileBusy = false } = {}
   }
 
   if (payload.state === 'aborted') {
-    broadcastToRenderers('openclaw:session-chat', {
+    publishExternalChat( {
       ...broadcastBase,
       state: 'aborted',
       text: run.fullText,
@@ -3739,7 +2518,7 @@ function handleExternalSessionChatEvent(payload, { allowWhileBusy = false } = {}
   }
 
   if (payload.state === 'error') {
-    broadcastToRenderers('openclaw:session-chat', {
+    publishExternalChat( {
       ...broadcastBase,
       state: 'error',
       error: payload.errorMessage || 'chat error',
@@ -4171,156 +2950,25 @@ async function runMeetingBriefingFlow(config) {
   }
 }
 
-const pendingHandoffRuns = new Map();
-const handoffInFlightSessions = new Set();
-const backgroundInjectWatermarks = new Map();
-const backgroundInjectTimers = new Map();
-
-function handleHandoffGatewayChatEvent(payload) {
-  const runId = payload?.runId != null ? String(payload.runId) : '';
-  const pending = runId ? pendingHandoffRuns.get(runId) : null;
-  if (!pending) return false;
-  const text = extractMessageText(payload?.message);
-  if (text && text.length >= pending.text.length) pending.text = text;
-  if (payload.state === 'final') {
-    clearTimeout(pending.timer);
-    pendingHandoffRuns.delete(runId);
-    pending.resolve(pending.text.trim());
-  } else if (payload.state === 'error' || payload.state === 'aborted') {
-    clearTimeout(pending.timer);
-    pendingHandoffRuns.delete(runId);
-    pending.reject(new Error(payload.errorMessage || '摘要生成中断'));
-  }
-  return true;
-}
-
-async function runSilentHandoffSummary(client, sessionKey) {
-  const prompt = [
-    '[系统 · 会话交接摘要]',
-    '请用 500 字以内提炼当前会话的交接卡，直接输出正文，不要寒暄、不要调用任何工具：',
-    '1. 正在进行的任务与当前进展',
-    '2. 已确认的结论、约束与关键文件路径',
-    '3. 下一步待办事项',
-  ].join('\n');
-  const idempotencyKey = `qizi-handoff-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  return new Promise(async (resolve, reject) => {
-    const entry = {
-      text: '',
-      runId: idempotencyKey,
-      resolve,
-      reject,
-      timer: null,
-    };
-    entry.timer = setTimeout(() => {
-      pendingHandoffRuns.delete(entry.runId);
-      pendingHandoffRuns.delete(idempotencyKey);
-      reject(new Error('提炼交接摘要超时'));
-    }, 45_000);
-    if (typeof entry.timer.unref === 'function') entry.timer.unref();
-    pendingHandoffRuns.set(idempotencyKey, entry);
-    try {
-      const ack = await client.request('chat.send', {
-        sessionKey,
-        message: prompt,
-        deliver: false,
-        idempotencyKey,
-      }, 20_000);
-      const serverRunId = ack?.runId ? String(ack.runId) : '';
-      if (serverRunId && serverRunId !== idempotencyKey) {
-        pendingHandoffRuns.delete(idempotencyKey);
-        entry.runId = serverRunId;
-        pendingHandoffRuns.set(serverRunId, entry);
-      }
-    } catch (err) {
-      clearTimeout(entry.timer);
-      pendingHandoffRuns.delete(entry.runId);
-      pendingHandoffRuns.delete(idempotencyKey);
-      reject(err);
-    }
-  });
-}
-
-async function performSessionHandoff({ sessionKey } = {}) {
-  const key = String(sessionKey || getSessionKey() || '').trim();
-  if (!key) return { ok: false, error: '未指定会话' };
-  if (handoffInFlightSessions.has(key)) {
-    return { ok: false, error: '该会话正在交接中' };
-  }
-  handoffInFlightSessions.add(key);
-  try {
-    const client = ensureGateway();
-    await client.waitForConnect();
-    const summary = await runSilentHandoffSummary(client, key);
-    if (!summary) {
-      return { ok: false, error: '未生成有效交接摘要，已取消重置' };
-    }
-    try {
-      await client.request('sessions.reset', { key, reason: 'new' }, 20_000);
-    } catch {
-      await client.request('sessions.reset', { key }, 20_000);
-    }
-    invalidateDisplayChatHistory(key);
-    await client.request('chat.inject', {
-      sessionKey: key,
-      label: '新会话交接摘要',
-      message: summary,
-    }, 15_000);
-    debugEvent('session', 'session_handoff_done', { sessionKey: key, summaryChars: summary.length });
-    return { ok: true, sessionKey: key, summary };
-  } catch (err) {
-    return { ok: false, error: formatGatewayError(err) || err?.message || '交接失败' };
-  } finally {
-    handoffInFlightSessions.delete(key);
-  }
-}
-
-function scheduleBackgroundInjectCheck(sessionKey) {
-  const key = String(sessionKey || '').trim();
-  if (!key || isMeetingA2ASessionKey(key)) return;
-  const agentId = parseAgentIdFromSessionKey(key);
-  if (!agentId || key !== shellSessionKeyForAgent(agentId)) return;
-  if (backgroundInjectTimers.has(key)) clearTimeout(backgroundInjectTimers.get(key));
-  const timer = setTimeout(() => {
-    backgroundInjectTimers.delete(key);
-    void inspectBackgroundInjectedSession(key);
-  }, 350);
-  if (typeof timer.unref === 'function') timer.unref();
-  backgroundInjectTimers.set(key, timer);
-}
-
-async function inspectBackgroundInjectedSession(sessionKey) {
-  if (!gateway?.connected) return;
-  if (sessionKey === getSessionKey()) return;
-  try {
-    const res = await gateway.request('chat.history', {
-      sessionKey,
-      limit: 3,
-      maxChars: 2000,
-    }, 10_000);
-    const rows = Array.isArray(res?.messages) ? res.messages : [];
-    const converted = convertHistoryMessages(rows);
-    const latest = [...converted].reverse().find((m) => m && m.who === 'them' && String(m.text || '').trim());
-    if (!latest) return;
-    const ts = Number(latest.sentAtMs || 0);
-    const sig = `${latest.serverId || ''}:${ts}:${String(latest.text || '').slice(0, 60)}`;
-    if (ts > 0 && Date.now() - ts > 5 * 60 * 1000) {
-      backgroundInjectWatermarks.set(sessionKey, sig);
-      return;
-    }
-    if (backgroundInjectWatermarks.get(sessionKey) === sig) return;
-    backgroundInjectWatermarks.set(sessionKey, sig);
-    broadcastToRenderers('openclaw:session-chat', {
-      sessionKey,
-      gatewayRunId: `inject:${sig}`,
-      passive: true,
-      state: 'final',
-      text: String(latest.text || '').slice(0, 400),
-      injected: true,
-    });
-  } catch {
-    // non-fatal background unread check
-  }
-}
+const {
+  handleHandoffGatewayChatEvent,
+  performSessionHandoff,
+  scheduleBackgroundInjectCheck,
+  noteExternalSessionChat,
+} = createHandoffFeature({
+  extractMessageText,
+  getSessionKey,
+  ensureGateway,
+  invalidateDisplayChatHistory,
+  debugEvent,
+  formatGatewayError,
+  isMeetingA2ASessionKey,
+  parseAgentIdFromSessionKey,
+  shellSessionKeyForAgent,
+  getGateway: () => gateway,
+  convertHistoryMessages,
+  broadcastToRenderers,
+});
 
 function handleSessionsChangedEvent(payload) {
   const keys = new Set();
@@ -4717,222 +3365,9 @@ function saveWindowState() {
   }
 }
 
-function loadComposerWindowState() {
-  const fallback = { width: null, height: COMPOSER_DEFAULT_HEIGHT, x: null, y: null };
-  try {
-    const saved = JSON.parse(fs.readFileSync(COMPOSER_STATE_PATH, 'utf8'));
-    const width = Math.max(COMPOSER_MIN_WIDTH, Math.min(2400, Number(saved.width) || 0));
-    const height = Math.max(COMPOSER_MIN_HEIGHT, Math.min(1600, Number(saved.height) || fallback.height));
-    const x = Number(saved.x);
-    const y = Number(saved.y);
-    if (!width || !Number.isFinite(x) || !Number.isFinite(y)) return { ...fallback, height };
-    const visible = screen.getAllDisplays().some((display) => {
-      const area = display.workArea;
-      return x < area.x + area.width - 80
-        && x + width > area.x + 80
-        && y < area.y + area.height - 40
-        && y + 48 > area.y;
-    });
-    if (!visible) return { width, height, x: null, y: null };
-    return { width, height, x, y };
-  } catch {
-    return fallback;
-  }
-}
-
-function saveComposerWindowState() {
-  if (composerGrowSnapshot) return;
-  if (!composerWindow || composerWindow.isDestroyed()) return;
-  try {
-    const bounds = composerWindow.getBounds();
-    fs.writeFileSync(COMPOSER_STATE_PATH, JSON.stringify({
-      x: bounds.x,
-      y: bounds.y,
-      width: bounds.width,
-      height: bounds.height,
-    }));
-  } catch {
-    // non-fatal
-  }
-}
-
-function defaultComposerBounds() {
-  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : { x: 80, y: 80, width: 440, height: 640 };
-  const area = screen.getDisplayMatching(parent).workArea;
-  const width = Math.max(COMPOSER_MIN_WIDTH, Math.min(parent.width || COMPOSER_MIN_WIDTH, 760));
-  const height = COMPOSER_DEFAULT_HEIGHT;
-  let x = parent.x + Math.round((parent.width - width) / 2);
-  let y = parent.y + parent.height - height;
-  x = Math.max(area.x, Math.min(x, area.x + area.width - width));
-  y = Math.max(area.y, Math.min(y, area.y + area.height - height));
-  return { x, y, width, height };
-}
-
-function placeComposerWindow(win) {
-  const saved = loadComposerWindowState();
-  const fallback = defaultComposerBounds();
-  const bounds = {
-    x: saved.x == null ? fallback.x : saved.x,
-    y: saved.y == null ? fallback.y : saved.y,
-    width: saved.width || fallback.width,
-    height: saved.height || fallback.height,
-  };
-  win.setMinimumSize(COMPOSER_MIN_WIDTH, COMPOSER_MIN_HEIGHT);
-  win.setBounds(bounds);
-}
-
-function liftComposerOnce() {
-  if (liftingComposer) return;
-  if (!composerWindow || composerWindow.isDestroyed() || !composerWindow.isVisible()) return;
-  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || mainWindow.isMinimized()) return;
-  liftingComposer = true;
-  try {
-    composerWindow.moveAbove(mainWindow.getMediaSourceId());
-  } catch (err) {
-    console.warn('[qizi] composer moveAbove failed:', err.message);
-    try { composerWindow.moveTop(); } catch { /* ignore */ }
-  } finally {
-    liftingComposer = false;
-  }
-}
-
-function raiseComposerAboveChat() {
-  // 标题栏拖动、双击缩放不会把点击交给页面，而且缩放动画结束时系统还会再把气泡窗排到最前。
-  // 所以一段操作里先抬一次，停稳后再抬一次。
-  if (!composerLiftArmed) {
-    composerLiftArmed = true;
-    liftComposerOnce();
-    setTimeout(() => {
-      composerLiftArmed = false;
-    }, 120);
-  }
-  clearTimeout(composerLiftTimer);
-  composerLiftTimer = setTimeout(() => {
-    composerLiftTimer = null;
-    liftComposerOnce();
-  }, 450);
-}
-
-let composerTopResize = null;
-
-function resizeComposerFromTop(phase, screenY) {
-  if (!composerWindow || composerWindow.isDestroyed()) {
-    composerTopResize = null;
-    return;
-  }
-  if (phase === 'end') {
-    composerTopResize = null;
-    saveComposerWindowState();
-    return;
-  }
-  const pointerY = Math.round(Number(screenY));
-  if (!Number.isFinite(pointerY)) return;
-  const current = composerWindow.getBounds();
-  if (phase === 'start' || !composerTopResize) {
-    composerTopResize = {
-      bottom: current.y + current.height,
-      grabOffset: pointerY - current.y,
-    };
-    if (phase === 'start') return;
-  }
-  const area = screen.getDisplayMatching(current).workArea;
-  let y = pointerY - composerTopResize.grabOffset;
-  let height = composerTopResize.bottom - y;
-  if (height < COMPOSER_MIN_HEIGHT) {
-    height = COMPOSER_MIN_HEIGHT;
-    y = composerTopResize.bottom - height;
-  }
-  if (height > 1600) {
-    height = 1600;
-    y = composerTopResize.bottom - height;
-  }
-  if (y < area.y) {
-    y = area.y;
-    height = composerTopResize.bottom - y;
-    if (height < COMPOSER_MIN_HEIGHT) return;
-  }
-  if (y === current.y && height === current.height) return;
-  composerWindow.setBounds({ x: current.x, y, width: current.width, height });
-}
-
-function growComposerWindow(extra) {
-  const amount = Math.ceil(Number(extra) || 0);
-  if (!composerWindow || composerWindow.isDestroyed() || amount <= 0) return { ok: true, changed: false };
-  if (!composerGrowSnapshot) composerGrowSnapshot = composerWindow.getBounds();
-  const current = composerWindow.getBounds();
-  const area = screen.getDisplayMatching(current).workArea;
-  const bottom = area.y + area.height;
-  let height = current.height + amount;
-  let y = current.y;
-  if (y + height > bottom) {
-    const overflow = y + height - bottom;
-    y = Math.max(area.y, y - overflow);
-    height = Math.min(height, bottom - y);
-  }
-  if (height <= current.height + 1 && Math.abs(y - current.y) < 1) return { ok: true, changed: false };
-  composerWindow.setBounds({ x: current.x, y, width: current.width, height });
-  return { ok: true, changed: true };
-}
-
-function restoreComposerWindowSize() {
-  if (!composerGrowSnapshot || !composerWindow || composerWindow.isDestroyed()) {
-    composerGrowSnapshot = null;
-    return { ok: true };
-  }
-  const snapshot = composerGrowSnapshot;
-  composerGrowSnapshot = null;
-  composerWindow.setBounds(snapshot);
-  saveComposerWindowState();
-  return { ok: true };
-}
-
-function applyComposerVisibility() {
-  if (!composerWindow || composerWindow.isDestroyed() || !composerReadyToShow) return;
-  const chatOpen = Boolean(
-    mainWindow
-    && !mainWindow.isDestroyed()
-    && mainWindow.isVisible()
-    && !mainWindow.isMinimized(),
-  );
-  if (composerSuppressed || composerDocked || !chatOpen) {
-    if (composerWindow.isVisible()) composerWindow.hide();
-    return;
-  }
-  if (!composerWindow.isVisible()) composerWindow.showInactive();
-  raiseComposerAboveChat();
-}
-
-function adoptComposerWindow(win) {
-  if (!win || win.isDestroyed()) return;
-  composerWindow = win;
-  win.webContents.setBackgroundThrottling(false);
-  try { win.setParentWindow(null); } catch { /* already top-level */ }
-  win.setMenu(null);
-  placeComposerWindow(win);
-  win.on('move', saveComposerWindowState);
-  win.on('resize', saveComposerWindowState);
-  win.on('close', (event) => {
-    saveComposerWindowState();
-    if (!isQuitting) event.preventDefault();
-  });
-  win.on('focus', () => {
-    raiseComposerAboveChat();
-  });
-  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-  applyComposerVisibility();
-}
 
 const chatRendererReloads = [];
 
-function discardCrashedComposerWindow() {
-  composerReadyToShow = false;
-  composerGrowSnapshot = null;
-  const win = composerWindow;
-  composerWindow = null;
-  if (!win || win.isDestroyed()) return;
-  win.removeAllListeners('close');
-  try { win.destroy(); } catch { /* ignore */ }
-}
 
 function recoverChatRenderer(details) {
   if (isQuitting) return;
@@ -5036,29 +3471,7 @@ function createWindow() {
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url, frameName }) => {
-    if (frameName === 'qizi-composer') {
-      return {
-        action: 'allow',
-        overrideBrowserWindowOptions: {
-          title: '输入',
-          frame: false,
-          transparent: true,
-          show: false,
-          resizable: true,
-          minimizable: false,
-          maximizable: false,
-          fullscreenable: false,
-          closable: true,
-          backgroundColor: '#00000000',
-          hasShadow: true,
-          minWidth: COMPOSER_MIN_WIDTH,
-          minHeight: COMPOSER_MIN_HEIGHT,
-          width: 480,
-          height: COMPOSER_DEFAULT_HEIGHT,
-          autoHideMenuBar: true,
-        },
-      };
-    }
+    if (frameName === 'qizi-composer') return composerWindowOpenResponse();
     if (openLinksExternally && isSafeExternalHttpUrl(url)) {
       openExternal(url);
     }
@@ -5755,175 +4168,6 @@ async function patchSessionControls(patch = {}) {
   }
 }
 
-// Gateway 单次 chat.history 最多 1000 条，响应还有约 512KB 的页上限。
-// 不跟 hasMore 时，主界面就只剩最新一页，更早的消息只能去历史窗口。
-const CHAT_HISTORY_PAGE_LIMIT = 1000;
-const CHAT_HISTORY_PAGE_GUARD = 400;
-/** @type {Map<string, { sessionId: string, totalMessages: number | null, raw: object[] }>} */
-const chatHistoryAssemblies = new Map();
-/** @type {Map<string, { epoch: number, promise: Promise<object[]> }>} */
-const chatHistoryAssemblyInflight = new Map();
-/** @type {Map<string, number>} */
-const chatHistoryEpoch = new Map();
-
-function invalidateDisplayChatHistory(sessionKey) {
-  const key = String(sessionKey || '').trim();
-  if (!key) return;
-  chatHistoryAssemblies.delete(key);
-  chatHistoryEpoch.set(key, (chatHistoryEpoch.get(key) || 0) + 1);
-  chatHistoryAssemblyInflight.delete(key);
-}
-
-function rawChatHistoryIdentity(message) {
-  if (!message || typeof message !== 'object') return '';
-  const meta = message.__openclaw;
-  if (!meta || typeof meta !== 'object') return '';
-  if (typeof meta.id === 'string' && meta.id) return `id:${meta.id}`;
-  if (typeof meta.seq === 'number' && Number.isSafeInteger(meta.seq)) return `seq:${meta.seq}`;
-  return '';
-}
-
-function takeUnseenHistoryMessages(messages, seen) {
-  const pageCounts = new Map();
-  const fresh = [];
-  for (const message of messages) {
-    const key = rawChatHistoryIdentity(message);
-    if (!key) {
-      fresh.push(message);
-      continue;
-    }
-    const count = (pageCounts.get(key) || 0) + 1;
-    pageCounts.set(key, count);
-    if (count > (seen.get(key) || 0)) fresh.push(message);
-  }
-  for (const [key, count] of pageCounts) {
-    seen.set(key, Math.max(count, seen.get(key) || 0));
-  }
-  return fresh;
-}
-
-function spliceCachedHistoryWithTail(cachedRaw, tailMessages) {
-  const anchor = tailMessages.map(rawChatHistoryIdentity).find(Boolean);
-  if (!anchor) return null;
-  const index = cachedRaw.findIndex((message) => rawChatHistoryIdentity(message) === anchor);
-  if (index < 0) return null;
-  return cachedRaw.slice(0, index).concat(tailMessages);
-}
-
-function requestDisplayHistoryPage(client, sessionKey, offset) {
-  return client.request('chat.history', {
-    sessionKey,
-    limit: CHAT_HISTORY_PAGE_LIMIT,
-    offset,
-    maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
-  });
-}
-
-function rememberAssembledHistory(sessionKey, sessionId, totalMessages, raw, epoch) {
-  if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) return;
-  chatHistoryAssemblies.set(sessionKey, { sessionId, totalMessages, raw });
-}
-
-async function assembleDisplayChatHistory(client, sessionKey, epoch) {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) {
-      return loadDisplayChatHistory(client, sessionKey);
-    }
-    const tail = await requestDisplayHistoryPage(client, sessionKey, 0);
-    if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) {
-      return loadDisplayChatHistory(client, sessionKey);
-    }
-    const tailMessages = Array.isArray(tail?.messages) ? tail.messages : [];
-    const sessionId = typeof tail?.sessionId === 'string' ? tail.sessionId : '';
-    const totalMessages = typeof tail?.totalMessages === 'number' ? tail.totalMessages : null;
-    if (!tail?.hasMore) {
-      rememberAssembledHistory(sessionKey, sessionId, totalMessages, tailMessages, epoch);
-      return tailMessages;
-    }
-
-    const cached = chatHistoryAssemblies.get(sessionKey);
-    const totalsAllowReuse = totalMessages == null
-      || cached?.totalMessages == null
-      || totalMessages >= cached.totalMessages;
-    if (cached && cached.sessionId === sessionId && totalsAllowReuse && Array.isArray(cached.raw)) {
-      const spliced = spliceCachedHistoryWithTail(cached.raw, tailMessages);
-      if (spliced) {
-        rememberAssembledHistory(sessionKey, sessionId, totalMessages, spliced, epoch);
-        return spliced;
-      }
-    }
-
-    const pages = [];
-    const seen = new Map();
-    let offset = 0;
-    let page = tail;
-    let restarted = false;
-    for (let guard = 0; guard < CHAT_HISTORY_PAGE_GUARD; guard += 1) {
-      if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) {
-        return loadDisplayChatHistory(client, sessionKey);
-      }
-      if (guard > 0) page = await requestDisplayHistoryPage(client, sessionKey, offset);
-      const pageSessionId = typeof page?.sessionId === 'string' ? page.sessionId : '';
-      const pageTotal = typeof page?.totalMessages === 'number' ? page.totalMessages : null;
-      if ((sessionId && pageSessionId && pageSessionId !== sessionId)
-        || (totalMessages != null && pageTotal != null && pageTotal !== totalMessages)) {
-        chatHistoryAssemblies.delete(sessionKey);
-        restarted = true;
-        break;
-      }
-      const messages = Array.isArray(page?.messages) ? page.messages : [];
-      pages.push(takeUnseenHistoryMessages(messages, seen));
-      const stalled = page?.hasMore === true
-        && (typeof page.nextOffset !== 'number' || page.nextOffset <= offset);
-      if (!page?.hasMore || stalled) {
-        const raw = pages.reverse().flat();
-        rememberAssembledHistory(sessionKey, pageSessionId || sessionId, pageTotal ?? totalMessages, raw, epoch);
-        return raw;
-      }
-      offset = page.nextOffset;
-    }
-    if (restarted) continue;
-    if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) {
-      return loadDisplayChatHistory(client, sessionKey);
-    }
-    return pages.reverse().flat();
-  }
-  if ((chatHistoryEpoch.get(sessionKey) || 0) !== epoch) {
-    return loadDisplayChatHistory(client, sessionKey);
-  }
-  const fallback = await requestDisplayHistoryPage(client, sessionKey, 0);
-  return Array.isArray(fallback?.messages) ? fallback.messages : [];
-}
-
-function loadDisplayChatHistory(client, sessionKey) {
-  const epoch = chatHistoryEpoch.get(sessionKey) || 0;
-  const existing = chatHistoryAssemblyInflight.get(sessionKey);
-  if (existing && existing.epoch === epoch) return existing.promise;
-  const promise = assembleDisplayChatHistory(client, sessionKey, epoch).finally(() => {
-    const current = chatHistoryAssemblyInflight.get(sessionKey);
-    if (current && current.promise === promise) {
-      chatHistoryAssemblyInflight.delete(sessionKey);
-    }
-  });
-  chatHistoryAssemblyInflight.set(sessionKey, { epoch, promise });
-  return promise;
-}
-
-function presentChatHistory(rawMessages) {
-  const messages = dedupeForwardHistoryMessages(convertHistoryMessages(rawMessages || []));
-  if (!isConciseMessagesEnabled()) return messages;
-  const preview = conciseTurnPreview(rawMessages);
-  if (preview.done || !preview.text) return messages;
-  messages.push({
-    who: 'them',
-    text: preview.text,
-    streaming: true,
-    external: true,
-    conciseLive: true,
-    time: '',
-  });
-  return messages;
-}
 
 async function loadChatHistoryForSession(sessionKey) {
   const key = String(sessionKey || '').trim();
@@ -5985,313 +4229,12 @@ async function loadChatHistory() {
   }
 }
 
-const VISION_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+const {
+  CHAT_ATTACHMENT_MAX_BYTES,
+  normalizeImageDataUrl,
+  buildChatAttachments,
+} = createAttachmentFeature();
 
-function isHeicLikeBuffer(buffer) {
-  if (!buffer || buffer.length < 12) return false;
-  if (buffer.toString('ascii', 4, 8) !== 'ftyp') return false;
-  const brands = buffer.toString('ascii', 8, Math.min(buffer.length, 64)).toLowerCase();
-  return /hei[cvx]|heif|mif1|msf1/.test(brands);
-}
-
-function sniffImageMime(buffer) {
-  if (!buffer || buffer.length < 12) return null;
-  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
-    return 'image/png';
-  }
-  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
-    return 'image/jpeg';
-  }
-  if (buffer.toString('ascii', 0, 3) === 'GIF') {
-    return 'image/gif';
-  }
-  if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') {
-    return 'image/webp';
-  }
-  if (isHeicLikeBuffer(buffer)) {
-    return 'image/heic';
-  }
-  return null;
-}
-
-function runProcess(command, args) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    proc.stderr.on('data', (chunk) => {
-      stderr += String(chunk);
-    });
-    proc.on('error', reject);
-    proc.on('exit', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(stderr.trim() || `${command} exit ${code}`));
-    });
-  });
-}
-
-async function convertBufferToJpegWithSips(buffer, inputExt) {
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-  const inputPath = path.join(os.tmpdir(), `qizi-img-in-${id}.${inputExt}`);
-  const outputPath = path.join(os.tmpdir(), `qizi-img-out-${id}.jpg`);
-  try {
-    fs.writeFileSync(inputPath, buffer);
-    await runProcess('sips', ['-s', 'format', 'jpeg', inputPath, '--out', outputPath]);
-    const jpegBuffer = fs.readFileSync(outputPath);
-    if (!jpegBuffer.length) {
-      throw new Error('sips produced empty output');
-    }
-    return jpegBuffer;
-  } finally {
-    try { fs.unlinkSync(inputPath); } catch { /* ignore */ }
-    try { fs.unlinkSync(outputPath); } catch { /* ignore */ }
-  }
-}
-
-async function convertBufferToJpeg(buffer, effectiveMime) {
-  const img = nativeImage.createFromBuffer(buffer);
-  if (!img.isEmpty()) {
-    return img.toJPEG(92);
-  }
-
-  if (process.platform !== 'darwin') {
-    throw new Error('无法读取图片，请换 JPG 或 PNG 格式');
-  }
-
-  const extCandidates = [];
-  if (effectiveMime.includes('heic') || effectiveMime.includes('heif') || isHeicLikeBuffer(buffer)) {
-    extCandidates.push('heic', 'heif');
-  }
-  extCandidates.push('jpg', 'jpeg', 'png');
-  const seen = new Set();
-  for (const ext of extCandidates) {
-    if (seen.has(ext)) continue;
-    seen.add(ext);
-    try {
-      return await convertBufferToJpegWithSips(buffer, ext);
-    } catch {
-      // try next extension hint for mislabeled files
-    }
-  }
-
-  throw new Error('无法读取图片，请换 JPG 或 PNG 格式');
-}
-
-async function normalizeImageDataUrl(dataUrl) {
-  const match = /^data:([^;]+);base64,(.+)$/i.exec(dataUrl || '');
-  if (!match) return null;
-  const declaredMime = match[1].toLowerCase();
-  const base64 = match[2].replace(/\s+/g, '');
-  if (!base64) return null;
-
-  const buffer = Buffer.from(base64, 'base64');
-  const sniffedMime = sniffImageMime(buffer);
-  const effectiveMime = sniffedMime || declaredMime;
-  const mimeMismatch = Boolean(sniffedMime && sniffedMime !== declaredMime);
-  const needsConversion = !VISION_IMAGE_MIMES.has(effectiveMime) || mimeMismatch;
-
-  if (!needsConversion) {
-    return { mimeType: effectiveMime, base64 };
-  }
-
-  const jpegBuffer = await convertBufferToJpeg(buffer, effectiveMime);
-  return {
-    mimeType: 'image/jpeg',
-    base64: jpegBuffer.toString('base64'),
-  };
-}
-
-async function dataUrlToAttachment(dataUrl, index) {
-  const normalized = await normalizeImageDataUrl(dataUrl);
-  if (!normalized) return null;
-  const ext = normalized.mimeType.split('/')[1] || 'jpg';
-  return {
-    type: 'image',
-    mimeType: normalized.mimeType,
-    fileName: `image-${index + 1}.${ext}`,
-    content: normalized.base64,
-  };
-}
-
-async function pendingFileToAttachment(fileEntry, index) {
-  const dataUrl = fileEntry?.dataUrl;
-  const match = /^data:([^;]+);base64,(.+)$/i.exec(dataUrl || '');
-  if (!match) return null;
-  let mimeType = (fileEntry?.mimeType || match[1] || '').toLowerCase();
-  let base64 = match[2].replace(/\s+/g, '');
-  const sizeBytes = Buffer.byteLength(base64, 'base64');
-  if (sizeBytes > CHAT_ATTACHMENT_MAX_BYTES) {
-    throw new Error(`${fileEntry?.name || '文件'} 超过 20MB 上限`);
-  }
-
-  const buffer = Buffer.from(base64, 'base64');
-  const sniffed = sniffImageMime(buffer);
-  const isImage = mimeType.startsWith('image/') || Boolean(sniffed);
-  if (isImage) {
-    const normalized = await normalizeImageDataUrl(dataUrl);
-    if (!normalized) return null;
-    mimeType = normalized.mimeType;
-    base64 = normalized.base64;
-  }
-
-  const fileName = fileEntry?.name || `file-${index + 1}`;
-  return {
-    type: isImage ? 'image' : 'file',
-    mimeType,
-    fileName,
-    content: base64,
-  };
-}
-
-async function buildChatAttachments(images = [], files = []) {
-  const attachments = [];
-  for (let idx = 0; idx < images.length; idx += 1) {
-    const attachment = await dataUrlToAttachment(images[idx], idx);
-    if (attachment) attachments.push(attachment);
-  }
-  for (let idx = 0; idx < files.length; idx += 1) {
-    const attachment = await pendingFileToAttachment(files[idx], images.length + idx);
-    if (attachment) attachments.push(attachment);
-  }
-  return attachments;
-}
-
-async function forwardMessageToAgents({ agentIds, message, dedupeScope } = {}) {
-  const ids = Array.isArray(agentIds)
-    ? [...new Set(agentIds.filter((id) => typeof id === 'string' && id.trim()))]
-    : [];
-  if (ids.length === 0) {
-    return { ok: false, error: '请至少选择一个 Agent' };
-  }
-  const trimmed = typeof message === 'string' ? message.trim() : '';
-  if (!trimmed) {
-    return { ok: false, error: '转发内容为空' };
-  }
-
-  const meetingForward = isMeetingForwardScope(dedupeScope);
-  const scope = buildForwardDedupeScope(ids, trimmed, dedupeScope);
-  const inFlightKey = meetingForward ? scope : buildManualForwardAttemptKey();
-
-  if (meetingForward) {
-    pruneRecentForwardScopes();
-    loadForwardSentRegistry();
-    const recentTs = recentForwardScopes.get(scope);
-    if (recentTs && Date.now() - recentTs < FORWARD_DEDUP_MS) {
-      return { ok: true, deduped: true, results: [] };
-    }
-    if (ids.every((agentId) => isForwardAlreadySent(agentId, scope) || isForwardBodyAlreadySent(agentId, trimmed))) {
-      return { ok: true, deduped: true, results: [] };
-    }
-  }
-
-  if (forwardInFlight.has(inFlightKey)) {
-    return forwardInFlight.get(inFlightKey);
-  }
-
-  const work = (async () => {
-    try {
-      const client = ensureGateway();
-      await client.waitForConnect();
-      const result = await client.request('agents.list', {});
-      const mainKey = result?.mainKey || 'main';
-      const rawAgents = Array.isArray(result?.agents) ? result.agents : [];
-      const targets = uniqueAgentsMatchingIds(rawAgents, ids);
-      if (targets.length === 0) {
-        return { ok: false, error: '未找到所选 Agent' };
-      }
-      const matchedEntryCount = rawAgents.filter((agent) => ids.includes(agent?.id)).length;
-      if (matchedEntryCount > targets.length) {
-        console.warn(
-          `[qizi] forward: agents.list had ${matchedEntryCount} entries for ${targets.length} unique target(s); deduped before send`,
-        );
-      }
-
-      const results = [];
-      for (const agent of targets) {
-        const sessionKey = shellSessionKeyForAgent(agent.id, mainKey);
-        const idempotencyKey = meetingForward
-          ? buildForwardIdempotencyKey(scope, agent.id)
-          : `qizi-fwd-${inFlightKey}-${agent.id}`.slice(0, 120);
-        if (meetingForward && (isForwardAlreadySent(agent.id, scope) || isForwardBodyAlreadySent(agent.id, trimmed))) {
-          results.push({
-            agentId: agent.id,
-            sessionKey,
-            ok: true,
-            deduped: true,
-            runId: idempotencyKey,
-          });
-          continue;
-        }
-        try {
-          const ack = await client.request('chat.send', {
-            sessionKey,
-            message: trimmed,
-            idempotencyKey,
-            ...sendFieldsForSession(sessionKey),
-          });
-          const gatewayRunId = (ack && ack.runId) || idempotencyKey;
-          debugEvent('session', 'forward_sent', {
-            agentId: agent.id,
-            sessionKey,
-            runId: gatewayRunId,
-            idempotencyKey,
-          });
-          if (meetingForward) {
-            markForwardSent(agent.id, scope, trimmed);
-          }
-          watchForwardSession(sessionKey, agent.id, gatewayRunId);
-          results.push({
-            agentId: agent.id,
-            sessionKey,
-            ok: true,
-            runId: gatewayRunId,
-          });
-        } catch (err) {
-          results.push({
-            agentId: agent.id,
-            sessionKey,
-            ok: false,
-            error: formatGatewayError(err),
-          });
-        }
-      }
-
-      const failed = results.filter((entry) => !entry.ok);
-      if (failed.length === results.length) {
-        return {
-          ok: false,
-          error: failed.map((entry) => entry.error).filter(Boolean).join('；') || '转发失败',
-          results,
-        };
-      }
-      pruneForwardWatchState();
-      if (meetingForward && failed.length === 0) {
-        recentForwardScopes.set(scope, Date.now());
-      }
-      const newSends = results.filter((entry) => entry.ok && !entry.deduped);
-      if (newSends.length > 0) {
-        broadcastToRenderers('openclaw:forward-sent', {
-          targets: newSends.map((entry) => ({
-            agentId: entry.agentId,
-            sessionKey: entry.sessionKey,
-            runId: entry.runId,
-          })),
-        });
-      }
-      return {
-        ok: true,
-        deduped: newSends.length === 0,
-        results,
-      };
-    } catch (err) {
-      return { ok: false, error: formatGatewayError(err) };
-    } finally {
-      forwardInFlight.delete(inFlightKey);
-    }
-  })();
-
-  forwardInFlight.set(inFlightKey, work);
-  return work;
-}
 
 async function streamChat(event, { message, attachments, runId, priorAssistantText: priorFromRenderer, sessionKey: requestedSessionKey }) {
   const client = ensureGateway();
@@ -6361,47 +4304,6 @@ async function streamChat(event, { message, attachments, runId, priorAssistantTe
   });
 }
 
-ipcMain.handle('composer:mounted', (event) => {
-  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
-  composerReadyToShow = true;
-  applyComposerVisibility();
-  return { ok: true };
-});
-
-ipcMain.handle('composer:suppressed', (event, suppressed) => {
-  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
-  composerSuppressed = Boolean(suppressed);
-  applyComposerVisibility();
-  return { ok: true };
-});
-
-ipcMain.handle('composer:docked', (event, docked) => {
-  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
-  composerDocked = Boolean(docked);
-  if (composerDocked) restoreComposerWindowSize();
-  applyComposerVisibility();
-  return { ok: true };
-});
-
-ipcMain.on('composer:raise', (event) => {
-  if (!getAuthorizedMainWindow(event)) return;
-  raiseComposerAboveChat();
-});
-
-ipcMain.handle('composer:grow', (event, extra) => {
-  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
-  return growComposerWindow(extra);
-});
-
-ipcMain.handle('composer:restore-size', (event) => {
-  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
-  return restoreComposerWindowSize();
-});
-
-ipcMain.on('composer:top-resize', (event, payload) => {
-  if (!getAuthorizedMainWindow(event)) return;
-  resizeComposerFromTop(payload?.phase, payload?.screenY);
-});
 
 ipcMain.handle('openclaw:check', (event) => {
   if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
@@ -6425,6 +4327,15 @@ ipcMain.handle('openclaw:settings:save', (event, payload) => {
     const tokenless = payload?.tokenless === true;
     if (!wsUrl) return { ok: false, error: '请填写 WSS 地址' };
     if (!tokenless && !token) return { ok: false, error: '请填写 Gateway Token' };
+    if (Object.prototype.hasOwnProperty.call(payload || {}, 'sttProvider')
+      && normalizeSttProvider(payload.sttProvider) === 'cloud') {
+      const cloudUrl = normalizeSttCloudUrl(payload.sttCloudUrl) || normalizeSttCloudUrl(current.sttCloudUrl);
+      const cloudModel = normalizeSttCloudModel(payload.sttCloudModel) || normalizeSttCloudModel(current.sttCloudModel);
+      const cloudKey = String(payload.sttCloudKey || '').trim() || current.sttCloudKey;
+      if (!cloudUrl || !cloudModel || !cloudKey) {
+        return { ok: false, error: '云端识别需要接口地址、模型和 API Key' };
+      }
+    }
     saveShellSettings({
       wsUrl,
       token,
@@ -6438,6 +4349,18 @@ ipcMain.handle('openclaw:settings:save', (event, payload) => {
         ? payload.autoHandoffEnabled === true
         : undefined,
       sendShortcut: payload?.sendShortcut,
+      sttProvider: Object.prototype.hasOwnProperty.call(payload || {}, 'sttProvider')
+        ? payload.sttProvider
+        : undefined,
+      sttCloudUrl: Object.prototype.hasOwnProperty.call(payload || {}, 'sttCloudUrl')
+        ? payload.sttCloudUrl
+        : undefined,
+      sttCloudModel: Object.prototype.hasOwnProperty.call(payload || {}, 'sttCloudModel')
+        ? payload.sttCloudModel
+        : undefined,
+      sttCloudKey: Object.prototype.hasOwnProperty.call(payload || {}, 'sttCloudKey')
+        ? payload.sttCloudKey
+        : undefined,
     });
     const snapshot = getSettingsSnapshot();
     pushMaintaining('hermes:send-shortcut', {
@@ -6509,16 +4432,17 @@ ipcMain.handle('qizi-update:check', async (event) => {
   const { version } = require('./package.json');
   try {
     const result = await checkForUpdate(version);
-    pendingUpdateInfo = result.updateAvailable ? result : null;
+    auxWindows.setPendingUpdateInfo(result.updateAvailable ? result : null);
     return result;
   } catch (err) {
-    pendingUpdateInfo = null;
+    auxWindows.setPendingUpdateInfo(null);
     return { ok: false, error: err.message || '检查更新失败' };
   }
 });
 
 ipcMain.handle('qizi-update:install', async (event) => {
   if (!getAuthorizedUpdateWindow(event)) return forbiddenSenderResult();
+  const pendingUpdateInfo = auxWindows.getPendingUpdateInfo();
   if (!pendingUpdateInfo?.updateAvailable || !pendingUpdateInfo.downloadUrl) {
     return { ok: false, error: '没有可安装的更新' };
   }
@@ -6910,7 +4834,31 @@ ipcMain.handle('openclaw:quit', (event) => {
   return { ok: true };
 });
 
-ipcMain.handle('openclaw:stt:status', () => getSttStatus());
+function sttOptionsFromPayload(payload) {
+  const saved = loadShellSettings();
+  const provider = payload?.provider === 'cloud' || payload?.provider === 'local'
+    ? payload.provider
+    : normalizeSttProvider(saved.sttProvider);
+  if (provider !== 'cloud') return { provider: 'local' };
+  return {
+    provider: 'cloud',
+    url: normalizeSttCloudUrl(payload?.cloudUrl) || saved.sttCloudUrl,
+    model: normalizeSttCloudModel(payload?.cloudModel) || saved.sttCloudModel,
+    apiKey: String(payload?.cloudKey || '').trim() || saved.sttCloudKey || '',
+  };
+}
+
+ipcMain.handle('openclaw:stt:status', () => {
+  const saved = loadShellSettings();
+  const provider = normalizeSttProvider(saved.sttProvider);
+  return {
+    ...getSttStatus(),
+    provider,
+    cloudUrl: saved.sttCloudUrl || '',
+    cloudModel: saved.sttCloudModel || '',
+    cloudReady: Boolean(saved.sttCloudUrl && saved.sttCloudModel && saved.sttCloudKey),
+  };
+});
 
 ipcMain.handle('openclaw:stt:install', async (event) => {
   if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
@@ -6923,14 +4871,16 @@ ipcMain.handle('openclaw:stt:install', async (event) => {
 ipcMain.handle('openclaw:stt:uninstall', () => uninstallStt());
 
 ipcMain.handle('openclaw:stt:transcribe', async (event, payload) => {
-  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
+  if (!getAuthorizedMainWindow(event) && !getAuthorizedMaintainingWindow(event)) {
+    return forbiddenSenderResult();
+  }
   const audioPath = payload?.audioPath;
   if (audioPath) {
     if (!isAllowedSttAudioPath(audioPath)) {
       return { ok: false, error: '音频路径无效' };
     }
     if (fs.existsSync(audioPath)) {
-      return transcribeAudioFile(audioPath);
+      return transcribeSpeech(audioPath, sttOptionsFromPayload(payload));
     }
     return { ok: false, error: '音频文件不存在' };
   }
@@ -6943,7 +4893,7 @@ ipcMain.handle('openclaw:stt:transcribe', async (event, payload) => {
   try {
     tmp = await tmpFile({ postfix: `.${ext.replace(/^\./, '')}` });
     fs.writeFileSync(tmp.path, Buffer.from(data, 'base64'));
-    return await transcribeAudioFile(tmp.path);
+    return await transcribeSpeech(tmp.path, sttOptionsFromPayload(payload));
   } catch (err) {
     return { ok: false, error: err.message || '识别失败' };
   } finally {
@@ -7311,10 +5261,6 @@ ipcMain.handle('openclaw:private-channel:set', (event, payload) => {
   privateChannelSetTail = run.then(() => {}, () => {});
   return run;
 });
-ipcMain.handle('openclaw:forward', (event, payload) => {
-  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
-  return forwardMessageToAgents(payload || {});
-});
 ipcMain.handle('openclaw:session:switch', (event, agentId) => {
   if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
   return switchToAgent(agentId);
@@ -7399,7 +5345,6 @@ ipcMain.handle('openclaw:abort', async (event, payload) => {
   return { aborted: runs.length > 0 };
 });
 
-const CHAT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 
 function mimeFromFilePath(filePath) {
   const ext = path.extname(filePath).slice(1).toLowerCase();
@@ -7480,40 +5425,6 @@ ipcMain.handle('openclaw:pickImages', async (event) => {
   }
 });
 
-ipcMain.handle('openclaw:export:word', async (event, payload) => {
-  const win = getAuthorizedMainWindow(event) || getAuthorizedHistoryWindow(event) || getAuthorizedMaintainingWindow(event);
-  if (!win) return forbiddenSenderResult();
-  const entries = Array.isArray(payload?.entries) ? payload.entries : [];
-  if (!entries.length) return { ok: false, error: '没有可导出的消息' };
-  if (entries.some((entry) => typeof entry?.html === 'string' && entry.html.trim())) {
-    return { ok: false, error: '导出格式无效' };
-  }
-  const stamp = new Date().toISOString().slice(0, 10);
-  const result = await dialog.showSaveDialog(win, {
-    title: '保存',
-    defaultPath: `qizi-export-${stamp}.md`,
-    filters: [
-      { name: 'Markdown', extensions: ['md'] },
-      { name: 'Word 文档', extensions: ['docx'] },
-    ],
-  });
-  if (result.canceled || !result.filePath) {
-    return { ok: false, cancelled: true };
-  }
-  try {
-    let filePath = result.filePath;
-    const ext = path.extname(filePath).toLowerCase();
-    if (ext !== '.md' && ext !== '.docx') filePath = `${filePath}.md`;
-    if (path.extname(filePath).toLowerCase() === '.docx') {
-      fs.writeFileSync(filePath, buildExportDocx(entries));
-    } else {
-      fs.writeFileSync(filePath, buildExportMarkdown(entries), 'utf8');
-    }
-    return { ok: true, path: filePath };
-  } catch (err) {
-    return { ok: false, error: err.message || '保存失败' };
-  }
-});
 
 ipcMain.handle('openclaw:pickFiles', async (event) => {
   const win = getAuthorizedMainWindow(event);
@@ -7587,7 +5498,9 @@ ipcMain.handle('openclaw:screenshot', async (event) => {
 });
 
 ipcMain.handle('openclaw:normalize-image', async (event, dataUrl) => {
-  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
+  if (!getAuthorizedMainWindow(event) && !getAuthorizedMaintainingWindow(event)) {
+    return forbiddenSenderResult();
+  }
   try {
     const normalized = await normalizeImageDataUrl(dataUrl);
     if (!normalized) {
@@ -7611,34 +5524,103 @@ ipcMain.handle('openclaw:history:open', (event, context) => {
 
 ipcMain.handle('openclaw:history:context', (event) => {
   if (!getAuthorizedHistoryWindow(event)) return null;
-  return historyWindowContext;
+  return auxWindows.getHistoryContext();
 });
 
 ipcMain.handle('openclaw:history:poke', (event) => {
   if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
+  const historyWindow = auxWindows.getHistoryWindow();
+  const historyWindowContext = auxWindows.getHistoryContext();
   if (historyWindow && !historyWindow.isDestroyed() && historyWindowContext?.sessionKey) {
     safeSendTo(historyWindow.webContents, 'openclaw:history:refresh', historyWindowContext);
   }
   return { ok: true };
 });
 
+const archiveFlushWaits = new Map();
+const copyEditDeliverWaits = new Map();
+
+function waitForRendererReply(bucket, requestId, timeoutMs) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      bucket.delete(requestId);
+      resolve(null);
+    }, timeoutMs);
+    bucket.set(requestId, (payload) => {
+      clearTimeout(timer);
+      resolve(payload);
+    });
+  });
+}
+
+ipcMain.on('openclaw:archive:flush-done', (event, payload) => {
+  if (!getAuthorizedMainWindow(event)) return;
+  const done = archiveFlushWaits.get(payload?.requestId);
+  if (!done) return;
+  archiveFlushWaits.delete(payload.requestId);
+  done(payload);
+});
+
+ipcMain.on('copy-edit:deliver-result', (event, payload) => {
+  if (!getAuthorizedMainWindow(event)) return;
+  const done = copyEditDeliverWaits.get(payload?.requestId);
+  if (!done) return;
+  copyEditDeliverWaits.delete(payload.requestId);
+  done(payload);
+});
+
+async function readLocalMessagesFromMainWindow(sessionKey) {
+  const key = String(sessionKey || '').trim();
+  if (!key) return [];
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    const requestId = crypto.randomUUID();
+    const pending = waitForRendererReply(archiveFlushWaits, requestId, 8000);
+    mainWindow.webContents.send('openclaw:archive:flush', { requestId, sessionKey: key });
+    await pending;
+  }
+  return messageArchive.read(key);
+}
+
+function historyArchiveIdentity(message) {
+  const serverId = String(message?.serverId || '').trim();
+  if (serverId) return `id:${serverId}`;
+  const text = String(message?.text || '').trim();
+  const who = String(message?.who || '');
+  const sent = message?.sentAtMs != null ? String(message.sentAtMs) : '';
+  return `raw:${who}\0${sent}\0${text}`;
+}
+
+function mergeHistoryArchive(base, extra) {
+  const out = Array.isArray(base) ? base.slice() : [];
+  const seen = new Set(out.map(historyArchiveIdentity));
+  for (const message of Array.isArray(extra) ? extra : []) {
+    if (!message || message.kind === 'tool') continue;
+    const id = historyArchiveIdentity(message);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(message);
+  }
+  return out;
+}
+
 ipcMain.handle('openclaw:history:read-local', async (event, payload) => {
   if (!getAuthorizedHistoryWindow(event)) return forbiddenSenderResult();
   const key = String(payload?.sessionKey || '').trim();
+  // 历史窗口是用来查旧记录的。磁盘归档是底，当前会话只补还没写进去的新消息。
+  const disk = key ? messageArchive.read(key) : [];
   const local = await readLocalMessagesFromMainWindow(key);
-  if (!key) return { ok: true, messages: local };
+  let messages = mergeHistoryArchive(disk, local);
+  if (!key) return { ok: true, messages };
   try {
     const client = ensureGateway();
     await client.waitForConnect();
     const raw = await loadDisplayChatHistory(client, key);
     const server = presentChatHistory(raw);
-    if (server.length > 0) {
-      return { ok: true, messages: composeServerTranscript(server, local) };
-    }
+    if (server.length > 0) messages = mergeHistoryArchive(messages, server);
   } catch (err) {
     console.warn('[qizi] history window server read failed:', err?.message || err);
   }
-  return { ok: true, messages: local };
+  return { ok: true, messages };
 });
 
 ipcMain.handle('openclaw:archive:list', (event) => {
@@ -7853,8 +5835,8 @@ ipcMain.handle('agent-files:save', async (event, payload) => {
 ipcMain.handle('copy-edit:open-from-history', (event, payload) => {
   if (!getAuthorizedHistoryWindow(event)) return { ok: false, error: '无权打开文案修订' };
   const clean = sanitizeCopyEditPayload(payload, {
-    sessionKey: historyWindowContext?.sessionKey || '',
-    agentLabel: historyWindowContext?.agentLabel || '',
+    sessionKey: auxWindows.getHistoryContext()?.sessionKey || '',
+    agentLabel: auxWindows.getHistoryContext()?.agentLabel || '',
   });
   if (!clean) return { ok: false, error: '没有可编辑的文字' };
   return openCopyEditWindow(clean);
@@ -7862,19 +5844,17 @@ ipcMain.handle('copy-edit:open-from-history', (event, payload) => {
 
 ipcMain.handle('copy-edit:payload', (event) => {
   if (!getAuthorizedCopyEditWindow(event)) return null;
-  return copyEditPayload;
+  return auxWindows.getCopyEditPayload();
 });
 
 ipcMain.on('copy-edit:dirty', (event, dirty) => {
   if (!getAuthorizedCopyEditWindow(event)) return;
-  copyEditDirty = dirty === true;
+  auxWindows.setCopyEditDirty(dirty);
 });
 
 ipcMain.on('copy-edit:close-action-result', (event, ok) => {
   if (!getAuthorizedCopyEditWindow(event)) return;
-  const wait = copyEditCloseWait;
-  copyEditCloseWait = null;
-  if (wait) wait(ok === true);
+  auxWindows.settleCopyEditClose(ok);
 });
 
 ipcMain.handle('copy-edit:send', async (event, payload) => {
@@ -7886,14 +5866,11 @@ ipcMain.handle('copy-edit:send', async (event, payload) => {
   const sessionKey = typeof payload?.sessionKey === 'string' ? payload.sessionKey.slice(0, 300) : '';
   const draftId = typeof payload?.draftId === 'string' ? payload.draftId : '';
   showMainWindow();
-  let result;
-  try {
-    result = await mainWindow.webContents.executeJavaScript(
-      `window.qiziDeliverCopyEditPrompt(${JSON.stringify(text)}, ${JSON.stringify(sessionKey)})`,
-    );
-  } catch (err) {
-    return { ok: false, error: err?.message || '发送失败' };
-  }
+  const requestId = crypto.randomUUID();
+  const pending = waitForRendererReply(copyEditDeliverWaits, requestId, 20000);
+  mainWindow.webContents.send('copy-edit:deliver', { requestId, text, sessionKey });
+  const reply = await pending;
+  const result = reply?.result;
   if (!result || typeof result !== 'object') return { ok: false, error: '发送失败' };
   if (result.ok) {
     removeCopyEditDraft(draftId);
@@ -8403,13 +6380,46 @@ ipcMain.handle('hermes:test', async (event, payload) => {
   }
 });
 
+async function prepareHermesImages(images, files) {
+  const preparedImages = [];
+  const preparedFiles = [];
+  for (const image of Array.isArray(images) ? images : []) {
+    const dataUrl = image?.dataUrl || (typeof image === 'string' ? image : '');
+    const normalized = await normalizeImageDataUrl(dataUrl);
+    if (!normalized) continue;
+    const name = String(image?.name || 'image.jpg').replace(/\.hei[cf]$/i, '.jpg');
+    preparedImages.push({
+      dataUrl: `data:${normalized.mimeType};base64,${normalized.base64}`,
+      name,
+    });
+  }
+  for (const file of Array.isArray(files) ? files : []) {
+    const name = String(file?.name || '');
+    const mime = String(file?.mimeType || '').toLowerCase();
+    const looksLikeHeic = /hei[cf]/.test(mime) || /\.hei[cf]$/i.test(name);
+    if (looksLikeHeic && file?.dataUrl) {
+      const normalized = await normalizeImageDataUrl(file.dataUrl);
+      if (normalized) {
+        preparedImages.push({
+          dataUrl: `data:${normalized.mimeType};base64,${normalized.base64}`,
+          name: name.replace(/\.hei[cf]$/i, '.jpg') || 'image.jpg',
+        });
+        continue;
+      }
+    }
+    preparedFiles.push(file);
+  }
+  return { images: preparedImages, files: preparedFiles };
+}
+
 ipcMain.handle('hermes:send', async (event, payload) => {
   if (!getAuthorizedMaintainingWindow(event)) return { ok: false, error: 'Forbidden' };
   try {
+    const prepared = await prepareHermesImages(payload?.images, payload?.files);
     await getMaintainingSession().send({
       text: payload?.text,
-      images: Array.isArray(payload?.images) ? payload.images : [],
-      files: Array.isArray(payload?.files) ? payload.files : [],
+      images: prepared.images,
+      files: prepared.files,
     });
     return { ok: true };
   } catch (err) {
@@ -8597,3 +6607,4 @@ process.on('uncaughtException', (err) => {
   }
   console.error('[qizi] uncaughtException:', err);
 });
+
