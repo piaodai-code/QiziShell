@@ -29,6 +29,7 @@ const {
 } = require('./meeting-record-remote');
 const {
   isMeetingA2ASessionKey,
+  buildMeetingSessionKey,
   isModeratorPostCloseStub,
   buildMeetingRequirementSections,
 } = require('./meeting-protocol');
@@ -322,6 +323,7 @@ let agentFilesContext = null;
 let auxiliaryModalRefCount = 0;
 /** @type {Map<string, { fullText: string, resolve: Function, reject: Function, timeout: NodeJS.Timeout, lastEventAt: number }>} */
 const pendingMeetingRuns = new Map();
+const subscribedMeetingSessions = new Set();
 let meetingBriefingRunning = false;
 let meetingBriefingCancelled = false;
 /** 当前会议群聊 session（与私聊 main session 隔离） */
@@ -1815,6 +1817,7 @@ function setActiveMeetingMeta(meta) {
 }
 
 function clearActiveMeeting() {
+  subscribedMeetingSessions.clear();
   activeMeetingSessionKey = null;
   activeMeetingMeta = null;
   activeMeetingRelay = null;
@@ -2468,10 +2471,35 @@ async function abortMeetingChatRun(sessionKey, runId) {
 }
 
 async function subscribeMeetingSession(client, sessionKey) {
+  if (!sessionKey || subscribedMeetingSessions.has(sessionKey)) return;
+  subscribedMeetingSessions.add(sessionKey);
   try {
     await client.request('sessions.messages.subscribe', { key: sessionKey });
   } catch (err) {
+    subscribedMeetingSessions.delete(sessionKey);
     console.warn('[qizi] meeting session subscribe failed:', err?.message || err);
+  }
+}
+
+async function resetMeetingSessions(record) {
+  const meetingId = String(record?.id || '').trim();
+  if (!meetingId) return;
+  const agentIds = [record.moderatorAgentId, ...(record.participantAgentIds || [])]
+    .map((id) => String(id || '').trim())
+    .filter(Boolean);
+  try {
+    const client = ensureGateway();
+    if (!client?.connected) return;
+    for (const agentId of agentIds) {
+      const key = buildMeetingSessionKey(agentId, meetingId);
+      try {
+        await client.request('sessions.reset', { key, reason: 'new' });
+      } catch (err) {
+        console.warn('[qizi] meeting session reset failed:', key, err?.message || err);
+      }
+    }
+  } catch (err) {
+    console.warn('[qizi] meeting session reset failed:', err?.message || err);
   }
 }
 
@@ -2715,14 +2743,14 @@ async function runMeetingBriefingFlow(config) {
           return;
         }
         if (event.type === 'done') {
+          clearActiveMeeting();
+          broadcastMeetingEvent(event);
           void (async () => {
             const forwardResult = await maybeForwardMeetingConclusion(
               config,
               event.payload?.messages,
               event.payload?.meetingId,
             );
-            clearActiveMeeting();
-            broadcastMeetingEvent(event);
             if (forwardResult) {
               broadcastMeetingEvent({
                 type: 'post_meeting_forward',
@@ -2761,6 +2789,7 @@ async function runMeetingBriefingFlow(config) {
       saveRecord: async (record) => {
         const saved = await saveFinishedMeeting(requestMeetingGateway, record);
         if (!saved.ok) throw new Error(saved.error || '保存会议记录失败');
+        await resetMeetingSessions(record);
         return saved.id;
       },
       isCancelled: () => meetingBriefingCancelled,
@@ -4336,22 +4365,36 @@ async function listMeetingPresets() {
     const client = await withMeetingPresetClient();
     const listed = await client.request('qizi.meetings.list', {});
     const meetings = Array.isArray(listed?.meetings) ? listed.meetings : [];
-    const loaded = await Promise.all(meetings.map(async (entry) => {
+    const presets = meetings.map((entry) => {
       const id = String(entry?.id || '').trim();
       if (!PRESET_ID_RE.test(id)) return null;
-      try {
-        const got = await client.request('qizi.meetings.get', { id });
-        return presetFromMarkdown(got?.markdown || '', id);
-      } catch (err) {
-        console.warn('[qizi] 读取会议参数失败', id, err.message);
-        return null;
-      }
-    }));
-    const presets = loaded.filter(Boolean);
+      const savedAt = String(entry?.savedAt || '').trim();
+      const savedAtMs = Date.parse(savedAt);
+      return {
+        id,
+        topic: String(entry?.topic || id).trim() || id,
+        savedAt,
+        savedAtMs: Number.isFinite(savedAtMs) ? savedAtMs : 0,
+      };
+    }).filter(Boolean);
     presets.sort((a, b) => b.savedAtMs - a.savedAtMs);
     return { ok: true, presets };
   } catch (err) {
     return { ok: false, error: formatGatewayError(err), presets: [] };
+  }
+}
+
+async function getMeetingPreset(id) {
+  const presetId = String(id || '').trim();
+  if (!PRESET_ID_RE.test(presetId)) return { ok: false, error: '会议 id 无效' };
+  try {
+    const client = await withMeetingPresetClient();
+    const got = await client.request('qizi.meetings.get', { id: presetId });
+    const preset = presetFromMarkdown(got?.markdown || '', presetId);
+    if (!preset) return { ok: false, error: '已保存的会议参数不完整' };
+    return { ok: true, preset };
+  } catch (err) {
+    return { ok: false, error: formatGatewayError(err) };
   }
 }
 
@@ -4435,6 +4478,11 @@ async function deleteMeetingPreset(raw) {
 ipcMain.handle('qizi-meeting:presets:list', async (event) => {
   if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
   return listMeetingPresets();
+});
+
+ipcMain.handle('qizi-meeting:presets:get', async (event, payload) => {
+  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
+  return getMeetingPreset(payload?.id);
 });
 
 ipcMain.handle('qizi-meeting:presets:save', async (event, payload) => {
@@ -4595,15 +4643,22 @@ ipcMain.handle('qizi-meeting:list-records', async (event) => {
   }
 });
 
+const priorTopicCache = new Map();
+
 ipcMain.handle('qizi-meeting:prior-topics', async (event, topic) => {
   if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
+  const key = String(topic || '').trim();
+  const cached = priorTopicCache.get(key);
+  if (cached && Date.now() - cached.at < 60_000) return cached.value;
   try {
-    const entries = (await listPriorSummaries(requestMeetingGateway, topic)).map((entry) => ({
+    const entries = (await listPriorSummaries(requestMeetingGateway, topic, { skipMigration: true })).map((entry) => ({
       meetingId: entry.meetingId,
       finishedAt: entry.finishedAt,
       excerpt: priorTopicExcerpt(entry.finalSummary),
     }));
-    return { ok: true, count: entries.length, entries };
+    const value = { ok: true, count: entries.length, entries };
+    priorTopicCache.set(key, { at: Date.now(), value });
+    return value;
   } catch (err) {
     return { ok: false, error: err.message || String(err) };
   }

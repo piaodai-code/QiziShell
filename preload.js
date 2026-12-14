@@ -165,6 +165,7 @@ contextBridge.exposeInMainWorld('qizi', {
   listMeetingRecords: () => ipcRenderer.invoke('qizi-meeting:list-records'),
   listPriorTopics: (topic) => ipcRenderer.invoke('qizi-meeting:prior-topics', topic),
   listMeetingPresets: () => ipcRenderer.invoke('qizi-meeting:presets:list'),
+  getMeetingPreset: (id) => ipcRenderer.invoke('qizi-meeting:presets:get', { id }),
   saveMeetingPreset: (payload) => ipcRenderer.invoke('qizi-meeting:presets:save', payload),
   checkReadingReport: (filePath) => ipcRenderer.invoke('qizi-meeting:check-reading-report', filePath),
   deleteMeetingPreset: (payload) => ipcRenderer.invoke('qizi-meeting:presets:delete', payload),

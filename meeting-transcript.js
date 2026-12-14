@@ -84,6 +84,32 @@ function createMeetingTranscript(config) {
     });
   }
 
+  function upsertParticipantStream(agentId, label, text, { streaming = true, kind = 'participant' } = {}) {
+    const trimmed = String(text || '');
+    let target = [...messages].reverse().find(
+      (message) => message.streaming && message.who === 'them' && message.speakerAgentId === agentId,
+    );
+    if (!target) {
+      const catalogEntry = (config.agentCatalog || []).find((agent) => agent.id === agentId);
+      target = {
+        who: 'them',
+        text: trimmed,
+        time: nowTimeLabel(),
+        streaming,
+        speakerAgentId: agentId,
+        speakerLabel: catalogEntry?.label || catalogEntry?.name || label || agentId,
+        meeting: true,
+        kind,
+      };
+      messages.push(target);
+    } else {
+      target.text = trimmed;
+      target.streaming = streaming;
+      if (kind) target.kind = kind;
+    }
+    return target;
+  }
+
   function appendParticipant({ agentId, label, text, kind = 'participant', excludeFromRound = false }) {
     finalizeStreaming();
     const trimmed = String(text || '').trim();
@@ -169,6 +195,7 @@ function createMeetingTranscript(config) {
     upsertModeratorStream,
     appendModerator,
     appendParticipant,
+    upsertParticipantStream,
     appendOwnerNote,
     appendSystem,
     formatForPrompt,

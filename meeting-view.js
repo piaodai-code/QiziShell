@@ -854,6 +854,22 @@
     if (event.type === 'briefing_redirect') {
       setStatus('主持在调用工具，已要求它直接开口…');
     }
+    if (event.type === 'transcript_patch') {
+      const index = Number(event.payload?.index);
+      const text = String(event.payload?.text || '');
+      const streaming = event.payload?.streaming !== false;
+      if (!Number.isInteger(index) || index < 0) return;
+      if (!meetingMessages[index]) return;
+      meetingMessages[index] = { ...meetingMessages[index], text, streaming };
+      const row = messagesEl?.children?.[index];
+      const bubble = row?.querySelector?.('.msg-bubble');
+      if (!bubble) return;
+      bubble.innerHTML = renderBubbleHtml(text, streaming);
+      const meta = row.querySelector('.msg-meta');
+      if (meta) meta.textContent = renderMetaHtml(meetingMessages[index]);
+      if (!streaming) window.QiziCodeBlocks?.decorate(row);
+      return;
+    }
     if (event.type === 'transcript') {
       applyTranscript(event.payload?.messages);
       viewingLive = true;

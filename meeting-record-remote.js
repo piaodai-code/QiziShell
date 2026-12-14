@@ -212,14 +212,14 @@ function localPriorEntries() {
   return entries;
 }
 
-async function listPriorSummaries(request, topic) {
+async function listPriorSummaries(request, topic, options = {}) {
   const key = String(topic || '').trim();
   if (!key) return [];
   const localEntries = localPriorEntries().filter((entry) => entry.topic === key);
   if (recordsApi !== 'missing') {
     try {
       const remote = await listRemoteRecords(request);
-      void migrateLocalRecords(request);
+      if (!options.skipMigration) void migrateLocalRecords(request);
       const seen = new Set();
       const merged = [];
       for (const entry of remote) {

@@ -164,7 +164,7 @@
     noRepeatStatusEl.hidden = false;
     noRepeatStatusEl.textContent = '正在读取近 7 日账本…';
     if (priorTimer) clearTimeout(priorTimer);
-    priorTimer = setTimeout(() => { void refreshPriorStatus(); }, 250);
+    priorTimer = setTimeout(() => { void refreshPriorStatus(); }, 600);
   }
 
   async function refreshPriorStatus() {
@@ -300,14 +300,29 @@
       title.textContent = preset.topic;
       const meta = document.createElement('span');
       meta.className = 'meeting-preset-option-meta';
-      const roundLabel = presetStore.roundCountLabel(preset.roundCount);
-      const modLabel = preset.moderatorLabel || preset.moderatorAgentId || '—';
-      meta.textContent = `${roundLabel} · ${modLabel}`;
+      if (preset.moderatorAgentId) {
+        const roundLabel = presetStore.roundCountLabel(preset.roundCount);
+        const modLabel = preset.moderatorLabel || preset.moderatorAgentId;
+        meta.textContent = `${roundLabel} · ${modLabel}`;
+      } else if (preset.savedAt) {
+        meta.textContent = String(preset.savedAt).slice(0, 16).replace('T', ' ');
+      }
       btn.appendChild(title);
       btn.appendChild(meta);
       btn.addEventListener('click', () => {
-        applyPreset(preset);
-        closePresetMenu();
+        void (async () => {
+          let chosen = preset;
+          if (!preset.moderatorAgentId && preset.id && window.qizi?.getMeetingPreset) {
+            const loaded = await window.qizi.getMeetingPreset(preset.id);
+            if (!loaded?.ok || !loaded.preset) {
+              showToast(loaded?.error || '读取会议失败', 'error');
+              return;
+            }
+            chosen = loaded.preset;
+          }
+          applyPreset(chosen);
+          closePresetMenu();
+        })();
       });
       presetMenu.appendChild(btn);
     }

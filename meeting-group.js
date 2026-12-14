@@ -195,10 +195,16 @@ async function startMeetingGroupRelay(config, deps) {
       timeoutMs: TURN_TIMEOUT_MS,
       absoluteTimeoutMs: allowRead ? READ_REPORT_TIMEOUT_MS : TURN_TIMEOUT_MS,
       stopOnTools: !allowRead,
-      onDelta: (text) => {
-        transcript.upsertModeratorStream(text, { streaming: true, kind });
-        emitTranscript();
-      },
+        onDelta: (text) => {
+          const before = transcript.getMessagesMutable().length;
+          const target = transcript.upsertModeratorStream(text, { streaming: true, kind });
+          const index = transcript.getMessagesMutable().indexOf(target);
+          if (transcript.getMessagesMutable().length !== before) emitTranscript({ force: true });
+          onEvent?.({
+            type: 'transcript_patch',
+            payload: { index, text, streaming: true },
+          });
+        },
     });
     let text = chatTurnText(result);
     if (kind === 'final_summary') text = stripMeetingAdjournedLine(text);
@@ -239,6 +245,16 @@ async function startMeetingGroupRelay(config, deps) {
         timeoutMs: TURN_TIMEOUT_MS,
         absoluteTimeoutMs: first && mustReadReport ? READ_REPORT_TIMEOUT_MS : TURN_TIMEOUT_MS,
         stopOnTools: !(first && mustReadReport),
+        onDelta: (text) => {
+          const before = transcript.getMessagesMutable().length;
+          const target = transcript.upsertParticipantStream(agentId, label, text, { streaming: true, kind });
+          const index = transcript.getMessagesMutable().indexOf(target);
+          if (transcript.getMessagesMutable().length !== before) emitTranscript({ force: true });
+          onEvent?.({
+            type: 'transcript_patch',
+            payload: { index, text, streaming: true },
+          });
+        },
       });
       reply = capMeetingSpeech(chatTurnText(result), MEETING_PARTICIPANT_HARD_CHARS);
     } catch (err) {
@@ -249,8 +265,20 @@ async function startMeetingGroupRelay(config, deps) {
       });
       reply = '';
     }
-    if (!reply) return '';
-    transcript.appendParticipant({ agentId, label, text: reply, kind });
+    const mutable = transcript.getMessagesMutable();
+    const last = mutable[mutable.length - 1];
+    const streamed = last?.who === 'them' && last.speakerAgentId === agentId && last.kind === kind;
+    if (!reply) {
+      if (streamed) mutable.pop();
+      emitTranscript({ force: true });
+      return '';
+    }
+    if (streamed) {
+      last.text = reply;
+      last.streaming = false;
+    } else {
+      transcript.appendParticipant({ agentId, label, text: reply, kind });
+    }
     emitTranscript({ force: true });
     markSent(sessionKey);
     onEvent?.({ type: 'participant_turn_end', payload: { agentId, label, text: reply, round, kind } });
