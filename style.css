@@ -2989,7 +2989,13 @@ body.drag-over .composer-pending {
   padding: 0 18px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+  overflow-x: auto;
 }
+.settings-ops-list { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 16px; }
+.settings-ops-option { display: flex; align-items: flex-start; gap: 8px; padding: 6px 2px; color: var(--text); font-size: 13px; }
+.settings-ops-option small { display: block; color: var(--meta-text); font-size: 11px; font-weight: 400; }
+.settings-ops-id { margin-left: 10px; color: var(--meta-text); font-size: 12px; font-weight: 400; }
+.settings-ops-option input { margin-top: 2px; }
 .settings-tab {
   border: none;
   background: transparent;

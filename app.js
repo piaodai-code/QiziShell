@@ -155,9 +155,14 @@ const settingsSttReadyMsgEl = document.getElementById('settings-stt-ready-msg');
 const settingsTabGatewayBtn = document.getElementById('settings-tab-gateway');
 const settingsTabAppBtn = document.getElementById('settings-tab-app');
 const settingsTabSttBtn = document.getElementById('settings-tab-stt');
+const settingsTabOpsBtn = document.getElementById('settings-tab-ops');
 const settingsPanelGatewayEl = document.getElementById('settings-panel-gateway');
 const settingsPanelAppEl = document.getElementById('settings-panel-app');
 const settingsPanelSttEl = document.getElementById('settings-panel-stt');
+const settingsPanelOpsEl = document.getElementById('settings-panel-ops');
+const settingsOpsAgentsEl = document.getElementById('settings-ops-agents');
+const settingsOpsChannelsEl = document.getElementById('settings-ops-channels');
+const settingsOpsStatusEl = document.getElementById('settings-ops-status');
 const sttRecordingOverlay = document.getElementById('stt-recording-overlay');
 const sttRecordingWaveCanvas = document.getElementById('stt-recording-wave');
 const sttRecordingWaveWrap = sttRecordingWaveCanvas?.closest('.stt-recording-wave-wrap');
@@ -764,9 +769,14 @@ const stage25Host = {
   get settingsTabGatewayBtn() { return settingsTabGatewayBtn; },
   get settingsTabAppBtn() { return settingsTabAppBtn; },
   get settingsTabSttBtn() { return settingsTabSttBtn; },
+  get settingsTabOpsBtn() { return settingsTabOpsBtn; },
   get settingsPanelGatewayEl() { return settingsPanelGatewayEl; },
   get settingsPanelAppEl() { return settingsPanelAppEl; },
   get settingsPanelSttEl() { return settingsPanelSttEl; },
+  get settingsPanelOpsEl() { return settingsPanelOpsEl; },
+  get settingsOpsAgentsEl() { return settingsOpsAgentsEl; },
+  get settingsOpsChannelsEl() { return settingsOpsChannelsEl; },
+  get settingsOpsStatusEl() { return settingsOpsStatusEl; },
   get sttRecordingOverlay() { return sttRecordingOverlay; },
   get sttRecordingWaveCanvas() { return sttRecordingWaveCanvas; },
   get sttRecordingWaveWrap() { return sttRecordingWaveWrap; },
@@ -6036,7 +6046,7 @@ const PERMISSION_CHOICES = [
     mode: 'read-only',
     glyph: 'read-only',
     title: '只读',
-    description: '智能体工具可以读取会话根目录中的内容，但无法写入或运行命令。',
+    description: '读取会话根目录中的内容，但无法写入或运行命令。',
   },
   {
     mode: 'guarded',

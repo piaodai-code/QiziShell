@@ -393,7 +393,7 @@ function onSendShortcutCaptureKey(event) {
 }
 
 function switchSettingsTab(tabId) {
-  const next = tabId === 'stt' || tabId === 'app' ? tabId : 'gateway';
+  const next = tabId === 'stt' || tabId === 'app' || tabId === 'ops' ? tabId : 'gateway';
   if (next !== 'stt' && host.sttRecording && host.sttRecordingMode === 'test') {
     host.stopSttRecording();
   }
@@ -404,6 +404,7 @@ function switchSettingsTab(tabId) {
     { id: 'gateway', btn: host.settingsTabGatewayBtn, panel: host.settingsPanelGatewayEl },
     { id: 'app', btn: host.settingsTabAppBtn, panel: host.settingsPanelAppEl },
     { id: 'stt', btn: host.settingsTabSttBtn, panel: host.settingsPanelSttEl },
+    { id: 'ops', btn: host.settingsTabOpsBtn, panel: host.settingsPanelOpsEl },
   ];
   tabs.forEach(({ id, btn, panel }) => {
     const active = id === next;
@@ -420,6 +421,7 @@ function switchSettingsTab(tabId) {
   if (next === 'gateway') {
     requestAnimationFrame(syncSettingsTestStatusLayout);
   }
+  if (next === 'ops') void loadOpsAgentSettings();
   updateSttUninstallFooterVisibility(host.sttReady);
 }
 
@@ -614,6 +616,131 @@ if (host.settingsTabAppBtn) {
 }
 if (host.settingsTabSttBtn) {
   host.settingsTabSttBtn.addEventListener('click', () => switchSettingsTab('stt'));
+}
+if (host.settingsTabOpsBtn) {
+  host.settingsTabOpsBtn.addEventListener('click', () => switchSettingsTab('ops'));
+}
+
+let opsSelection = { agentId: 'main', channelId: 'mac' };
+let opsAgentLabels = new Map();
+
+function opsAgentLabel(agent) {
+  if (!agent) return '';
+  const label = typeof agent.label === 'string' ? agent.label.trim() : '';
+  if (label) return label;
+  if (agent.id === 'main') return '启孜';
+  return agent.name || agent.id || '';
+}
+
+function opsEscape(value) {
+  return String(value || '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
+}
+
+function paintOpsRadios(container, name, options, selected) {
+  if (!container) return;
+  container.innerHTML = options.map((option) => {
+    const disabled = option.selectable === false ? ' disabled' : '';
+    const checked = option.id === selected ? ' checked' : '';
+    const detail = option.detail ? `<small>${opsEscape(option.detail)}</small>` : '';
+    const aside = option.aside ? `<span class="settings-ops-id">${opsEscape(option.aside)}</span>` : '';
+    return `<label class="settings-ops-option"><input type="radio" name="${name}" value="${opsEscape(option.id)}"${checked}${disabled}><span><span>${opsEscape(option.label)}</span>${aside}${detail}</span></label>`;
+  }).join('');
+}
+
+async function loadOpsAgentSettings({ quiet = false } = {}) {
+  const status = host.settingsOpsStatusEl;
+  if (status && !quiet) status.textContent = '正在读取…';
+  try {
+    const snapshot = window.qizi?.getSettings ? await window.qizi.getSettings() : {};
+    opsSelection = {
+      agentId: snapshot?.opsAgentId || 'main',
+      channelId: snapshot?.opsChannelId || 'mac',
+    };
+    const listed = window.qizi?.listAgents ? await window.qizi.listAgents() : { agents: [] };
+    const agents = Array.isArray(listed?.agents) ? listed.agents : [];
+    if (!agents.some((agent) => agent.id === opsSelection.agentId)) {
+      opsSelection.agentId = agents[0]?.id || 'main';
+    }
+    opsAgentLabels = new Map(agents.map((agent) => [agent.id, opsAgentLabel(agent)]));
+    paintOpsRadios(host.settingsOpsAgentsEl, 'settings-ops-agent', agents.map((agent) => ({
+      id: agent.id,
+      label: opsAgentLabels.get(agent.id) || agent.id,
+      aside: agent.id,
+      selectable: true,
+    })), opsSelection.agentId);
+    await paintOpsChannels();
+  } catch (err) {
+    if (status) status.textContent = err?.message || '没有读到 agent';
+  }
+}
+
+async function paintOpsChannels() {
+  const status = host.settingsOpsStatusEl;
+  const catalog = window.qizi?.getPrivateChannel
+    ? await window.qizi.getPrivateChannel(opsSelection.agentId)
+    : { options: [] };
+  if (!catalog?.ok && catalog?.error) {
+    if (status) status.textContent = catalog.error;
+  }
+  const options = Array.isArray(catalog?.options) && catalog.options.length
+    ? catalog.options
+    : [{ id: 'mac', label: 'Webchat', detail: '只在 QiziShell 里，不发到 App', selectable: true }];
+  if (!options.some((option) => option.id === opsSelection.channelId && option.selectable !== false)) {
+    opsSelection.channelId = 'mac';
+  }
+  paintOpsRadios(host.settingsOpsChannelsEl, 'settings-ops-channel', options, opsSelection.channelId);
+  const current = options.find((option) => option.id === opsSelection.channelId);
+  if (status && catalog?.ok !== false) {
+    status.textContent = current
+      ? `告警发给 ${opsAgentLabels.get(opsSelection.agentId) || opsSelection.agentId} 的${current.shortLabel || current.label}`
+      : '';
+  }
+}
+
+async function saveOpsSelection() {
+  if (!window.qizi?.setOpsRoute) return;
+  const status = host.settingsOpsStatusEl;
+  if (status) status.textContent = '正在保存…';
+  const result = await window.qizi.setOpsRoute({
+    agentId: opsSelection.agentId,
+    channelId: opsSelection.channelId,
+  });
+  if (!result?.ok) {
+    if (status) status.textContent = result?.error || '没有保存';
+    return;
+  }
+  opsSelection.channelId = result.channelId || opsSelection.channelId;
+  if (status) {
+    status.textContent = result.mode === 'webchat'
+      ? '已保存。告警只出现在 QiziShell 的 Webchat。'
+      : `已保存。告警走「${result.label || '所选通道'}」。`;
+  }
+}
+
+if (window.qizi?.onAgentsUpdated) {
+  window.qizi.onAgentsUpdated(() => {
+    const panel = document.getElementById('settings-panel-ops');
+    if (panel && !panel.hidden) void loadOpsAgentSettings({ quiet: true });
+  });
+}
+if (host.settingsOpsAgentsEl) {
+  host.settingsOpsAgentsEl.addEventListener('change', (event) => {
+    const id = event.target?.value;
+    if (!id) return;
+    opsSelection.agentId = id;
+    opsSelection.channelId = 'mac';
+    void paintOpsChannels().then(() => saveOpsSelection());
+  });
+}
+if (host.settingsOpsChannelsEl) {
+  host.settingsOpsChannelsEl.addEventListener('change', (event) => {
+    const id = event.target?.value;
+    if (!id) return;
+    opsSelection.channelId = id;
+    void saveOpsSelection();
+  });
 }
 if (host.settingsSendShortcutBtn) {
   host.settingsSendShortcutBtn.addEventListener('click', () => {

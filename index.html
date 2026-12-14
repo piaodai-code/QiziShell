@@ -31,7 +31,7 @@
             </button>
             <button type="button" class="app-menu-item" data-action="maintaining" role="menuitem">
               <img src="assets/icons/tools-wrench.png" alt="" class="app-menu-icon" aria-hidden="true">
-              <span>Maintianer</span>
+              <span>Monitoring</span>
             </button>
             <button type="button" class="app-menu-item" data-action="control" role="menuitem">
               <img src="assets/icons/openclaw-control.png" alt="" class="app-menu-icon" aria-hidden="true">
@@ -357,6 +357,7 @@
         <button type="button" class="settings-tab is-active" id="settings-tab-gateway" role="tab" aria-selected="true" aria-controls="settings-panel-gateway" data-settings-tab="gateway">Gateway 连接</button>
         <button type="button" class="settings-tab" id="settings-tab-app" role="tab" aria-selected="false" aria-controls="settings-panel-app" data-settings-tab="app">应用</button>
         <button type="button" class="settings-tab" id="settings-tab-stt" role="tab" aria-selected="false" aria-controls="settings-panel-stt" data-settings-tab="stt">语音识别</button>
+        <button type="button" class="settings-tab" id="settings-tab-ops" role="tab" aria-selected="false" aria-controls="settings-panel-ops" data-settings-tab="ops">运维agent</button>
       </div>
       <div class="settings-body">
         <div class="settings-tab-panel is-active" id="settings-panel-gateway" role="tabpanel" aria-labelledby="settings-tab-gateway" data-settings-panel="gateway">
@@ -506,6 +507,16 @@
               <textarea class="settings-stt-result" id="settings-stt-result" readonly placeholder="识别结果将显示在这里…" rows="3"></textarea>
             </div>
           </div>
+        </section>
+        </div>
+        <div class="settings-tab-panel" id="settings-panel-ops" role="tabpanel" aria-labelledby="settings-tab-ops" data-settings-panel="ops" hidden>
+        <section class="settings-section">
+          <p class="settings-hint">告警消息将发给选中的 agent，选中的通道。</p>
+          <h3 class="settings-section-title">Agent</h3>
+          <div class="settings-ops-list" id="settings-ops-agents" role="radiogroup" aria-label="运维 agent"></div>
+          <h3 class="settings-section-title">消息通道</h3>
+          <div class="settings-ops-list" id="settings-ops-channels" role="radiogroup" aria-label="运维消息通道"></div>
+          <p class="settings-hint" id="settings-ops-status"></p>
         </section>
         </div>
       </div>
