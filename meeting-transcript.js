@@ -37,10 +37,11 @@ function createMeetingTranscript(config) {
       streaming: false,
       speakerLabel: '任务书',
       meeting: true,
+      kind: 'briefing',
     });
   }
 
-  function upsertModeratorStream(text, { streaming = true } = {}) {
+  function upsertModeratorStream(text, { streaming = true, kind = 'opening' } = {}) {
     const trimmed = String(text || '');
     let target = [...messages].reverse().find(
       (m) => m.streaming && m.who === 'me' && m.speakerAgentId === moderatorId,
@@ -56,16 +57,18 @@ function createMeetingTranscript(config) {
         speakerAgentId: moderatorId,
         speakerLabel: moderatorLabel,
         meeting: true,
+        kind,
       };
       messages.push(target);
     } else {
       target.text = trimmed;
       target.streaming = streaming;
+      if (kind) target.kind = kind;
     }
     return target;
   }
 
-  function appendModerator(text) {
+  function appendModerator(text, { kind = 'opening' } = {}) {
     finalizeStreaming();
     const trimmed = String(text || '').trim();
     if (!trimmed) return;
@@ -77,10 +80,11 @@ function createMeetingTranscript(config) {
       speakerAgentId: moderatorId,
       speakerLabel: moderatorLabel,
       meeting: true,
+      kind,
     });
   }
 
-  function appendParticipant({ agentId, label, text }) {
+  function appendParticipant({ agentId, label, text, kind = 'participant', excludeFromRound = false }) {
     finalizeStreaming();
     const trimmed = String(text || '').trim();
     if (!trimmed) return;
@@ -94,6 +98,23 @@ function createMeetingTranscript(config) {
       speakerAgentId: agentId,
       speakerLabel: resolvedLabel,
       meeting: true,
+      kind,
+      excludeFromRound: Boolean(excludeFromRound),
+    });
+  }
+
+  function appendSystem(text) {
+    finalizeStreaming();
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return;
+    messages.push({
+      who: 'me',
+      text: trimmed,
+      time: nowTimeLabel(),
+      streaming: false,
+      speakerLabel: '系统',
+      meeting: true,
+      kind: 'system',
     });
   }
 
@@ -109,6 +130,7 @@ function createMeetingTranscript(config) {
       speakerLabel: '老大',
       meeting: true,
       moderatorOnly: true,
+      kind: 'owner',
     });
   }
 
@@ -148,6 +170,7 @@ function createMeetingTranscript(config) {
     appendModerator,
     appendParticipant,
     appendOwnerNote,
+    appendSystem,
     formatForPrompt,
   };
 }

@@ -2561,16 +2561,6 @@ function runMeetingChatTurn(sessionKey, message, {
   });
 }
 
-async function injectMeetingChatMessage(sessionKey, message, label) {
-  const client = ensureGateway();
-  await client.waitForConnect();
-  await client.request('chat.inject', {
-    sessionKey,
-    message,
-    label,
-  });
-}
-
 function resolveExecAgentLabel(config, agentId) {
   const catalog = config?.agentCatalog || [];
   const entry = catalog.find((a) => a.id === agentId);
@@ -4588,10 +4578,8 @@ ipcMain.handle('qizi-meeting:send-owner-note', async (event, payload) => {
   if (!text) return { ok: false, error: '消息不能为空' };
   if (!meetingBriefingRunning) return { ok: false, error: '会议未进行中' };
   if (!activeMeetingRelay?.appendOwnerNote) return { ok: false, error: '会议尚未就绪' };
-  if (!activeMeetingSessionKey) return { ok: false, error: '会议 session 未就绪' };
   try {
     activeMeetingRelay.appendOwnerNote(text);
-    await injectMeetingChatMessage(activeMeetingSessionKey, text, '老大');
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err.message || String(err) };

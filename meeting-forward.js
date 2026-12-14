@@ -1,9 +1,6 @@
 const { formatForwardForAgent } = require('./forward-format');
 const { localParts } = require('./message-time');
-const {
-  isMeetingClosingMessage,
-  isModeratorPostCloseStub,
-} = require('./meeting-protocol');
+const { isModeratorPostCloseStub } = require('./meeting-protocol');
 
 function isModeratorMessage(msg, moderatorAgentId) {
   if (!msg || msg.streaming) return false;
@@ -32,22 +29,12 @@ function hasSubstantiveMeetingSummary(text) {
   return t.length >= 80;
 }
 
-function scoreModeratorSummary(text) {
-  const t = String(text || '').trim();
-  if (!t || isMeetingClosingStub(t) || isModeratorPostCloseStub(t)) return -1;
-  let score = 0;
-  if (/最终总结|🏁/.test(t)) score += 12;
-  if (/\*\*结论\*\*|##\s*最终总结/i.test(t)) score += 8;
-  if (/结论|共识/.test(t)) score += 5;
-  if (/派活/.test(t)) score += 5;
-  if (isMeetingClosingMessage(t)) score += 3;
-  if (hasSubstantiveMeetingSummary(t)) score += 2;
-  score += Math.min(t.length / 250, 6);
-  return score;
-}
-
 function findModeratorFinalMessage(messages, moderatorAgentId) {
   if (!Array.isArray(messages) || !moderatorAgentId) return null;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const msg = messages[index];
+    if (msg?.kind === 'final_summary' && String(msg.text || '').trim()) return msg;
+  }
 
   const modMsgs = [];
   for (const msg of messages) {
@@ -58,29 +45,20 @@ function findModeratorFinalMessage(messages, moderatorAgentId) {
   }
   if (modMsgs.length === 0) return null;
 
-  let best = null;
-  let bestScore = -1;
-  for (let i = modMsgs.length - 1; i >= 0; i -= 1) {
-    const { msg, text } = modMsgs[i];
-    const score = scoreModeratorSummary(text);
-    if (score > bestScore) {
-      bestScore = score;
-      best = msg;
+  for (let index = modMsgs.length - 1; index >= 0; index -= 1) {
+    const { msg, text } = modMsgs[index];
+    if (/最终总结/.test(text) || /meeting\s+adjourned/i.test(text)) {
+      if (!isMeetingClosingStub(text)) return msg;
     }
   }
-  if (best && bestScore > 0) return best;
-
-  for (let i = modMsgs.length - 1; i >= 0; i -= 1) {
-    const { msg, text } = modMsgs[i];
-    if (isMeetingClosingStub(text)) continue;
-    if (hasSubstantiveMeetingSummary(text)) return msg;
+  for (let index = modMsgs.length - 1; index >= 0; index -= 1) {
+    const { msg, text } = modMsgs[index];
+    if (!isMeetingClosingStub(text) && hasSubstantiveMeetingSummary(text)) return msg;
   }
-
-  for (let i = modMsgs.length - 1; i >= 0; i -= 1) {
-    const { msg, text } = modMsgs[i];
+  for (let index = modMsgs.length - 1; index >= 0; index -= 1) {
+    const { msg, text } = modMsgs[index];
     if (!isMeetingClosingStub(text)) return msg;
   }
-
   return modMsgs[modMsgs.length - 1].msg;
 }
 

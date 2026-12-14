@@ -103,135 +103,7 @@ function meetingSummaryGuidance(softMax, hardMax, { final = false } = {}) {
   ].join('\n');
 }
 
-function moderatorSpeechGuidance(speechKind, softChars, hardChars) {
-  if (speechKind === 'round_summary' || speechKind === 'final_summary') {
-    return meetingSummaryGuidance(softChars, hardChars, { final: speechKind === 'final_summary' });
-  }
-  return meetingSpeechGuidance(softChars, hardChars);
-}
-
-function participantsSpokenSinceLastModerator(messages, roster, moderatorId) {
-  const rosterIds = new Set((roster || []).map((r) => r.agentId));
-  if (rosterIds.size === 0) return new Set();
-
-  let lastModIdx = -1;
-  for (let i = (messages || []).length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (msg.who === 'me' && msg.speakerAgentId === moderatorId && msg.speakerLabel !== '任务书') {
-      lastModIdx = i;
-      break;
-    }
-  }
-
-  const spokeSince = new Set();
-  for (let i = lastModIdx + 1; i < (messages || []).length; i += 1) {
-    const msg = messages[i];
-    if (msg.who === 'them' && msg.speakerAgentId && rosterIds.has(msg.speakerAgentId)) {
-      spokeSince.add(msg.speakerAgentId);
-    }
-  }
-  return spokeSince;
-}
-
-function shouldUseModeratorSummaryLimits(messages, roster, moderatorId) {
-  const rosterIds = (roster || []).map((r) => r.agentId).filter(Boolean);
-  if (rosterIds.length === 0) return false;
-  const spokeSince = participantsSpokenSinceLastModerator(messages, roster, moderatorId);
-  return rosterIds.every((id) => spokeSince.has(id));
-}
-
-function participantTurnCounts(messages, roster) {
-  const rosterIds = new Set((roster || []).map((r) => r.agentId));
-  const counts = new Map();
-  for (const msg of messages || []) {
-    if (msg.excludeFromRound) continue;
-    if (msg.who !== 'them' || !msg.speakerAgentId || !rosterIds.has(msg.speakerAgentId)) continue;
-    counts.set(msg.speakerAgentId, (counts.get(msg.speakerAgentId) || 0) + 1);
-  }
-  return counts;
-}
-
 /** 按每人发言次数推断当前轮次派发状态（不受「主持接话」消息重置影响） */
-function resolveRoundDispatchState(messages, roster, roundCount) {
-  const rosterList = roster || [];
-  if (rosterList.length === 0) {
-    return { phase: 'dispatch', activeRound: 1, remaining: [] };
-  }
-  const counts = participantTurnCounts(messages, rosterList);
-  const rounds = normalizeRoundCount(roundCount);
-  const countValues = rosterList.map((entry) => counts.get(entry.agentId) || 0);
-  const minCount = Math.min(...countValues);
-  const allSynced = countValues.every((value) => value === minCount);
-
-  if (allSynced && minCount >= rounds) {
-    return { phase: 'all_rounds_done', activeRound: rounds, remaining: [] };
-  }
-  if (allSynced && minCount > 0) {
-    return {
-      phase: 'round_complete',
-      completedRound: minCount,
-      activeRound: minCount + 1,
-      remaining: [],
-    };
-  }
-
-  const activeRound = minCount + 1;
-  const remaining = rosterList.filter((entry) => (counts.get(entry.agentId) || 0) < activeRound);
-  return { phase: 'dispatch', activeRound, remaining };
-}
-
-function hasParticipantSpokenActiveRound(messages, roster, agentId, roundCount) {
-  if (!agentId || !Array.isArray(roster) || roster.length === 0) return false;
-  const state = resolveRoundDispatchState(messages, roster, roundCount);
-  if (state.phase !== 'dispatch') return false;
-  const counts = participantTurnCounts(messages, roster);
-  return (counts.get(agentId) || 0) >= state.activeRound;
-}
-
-function isFinalSummaryExpected(messages, roster, roundCount) {
-  const rounds = normalizeRoundCount(roundCount);
-  const counts = participantTurnCounts(messages, roster);
-  return (roster || []).every((entry) => (counts.get(entry.agentId) || 0) >= rounds);
-}
-
-function resolveModeratorSpeechMode(messages, roster, moderatorId, roundCount) {
-  if (isFinalSummaryExpected(messages, roster, roundCount)) {
-    return {
-      kind: 'final_summary',
-      softChars: MEETING_MODERATOR_FINAL_SOFT_CHARS,
-      hardChars: 0,
-    };
-  }
-  if (!shouldUseModeratorSummaryLimits(messages, roster, moderatorId)) {
-    return {
-      kind: 'dispatch',
-      softChars: MEETING_MODERATOR_SOFT_CHARS,
-      hardChars: MEETING_MODERATOR_HARD_CHARS,
-    };
-  }
-  return {
-    kind: 'round_summary',
-    softChars: MEETING_MODERATOR_SUMMARY_SOFT_CHARS,
-    hardChars: MEETING_MODERATOR_SUMMARY_HARD_CHARS,
-  };
-}
-
-function capModeratorSpeech(text, messages, roster, moderatorId, roundCount, speechKindOverride) {
-  const mode = speechKindOverride
-    ? {
-      kind: speechKindOverride,
-      hardChars: speechKindOverride === 'final_summary' ? 0 : MEETING_MODERATOR_SUMMARY_HARD_CHARS,
-    }
-    : resolveModeratorSpeechMode(messages, roster, moderatorId, roundCount);
-  const raw = String(text || '').trim();
-  if (mode.kind === 'final_summary') {
-    return raw;
-  }
-  if (/最终总结|🏁\s*最终总结/i.test(raw)) {
-    return raw;
-  }
-  return capMeetingSpeech(raw, mode.hardChars);
-}
 
 function meetingSpeechGuidance(softMax, hardMax) {
   return [
@@ -288,12 +160,6 @@ function resolveRosterLabel(roster, agentId) {
   return entry?.label || agentId;
 }
 
-function resolveLastParticipantLabel(roster, messages) {
-  const agentId = getLastParticipantAgentId(messages);
-  if (!agentId) return '';
-  return `${resolveRosterLabel(roster, agentId)} (@${agentId})`;
-}
-
 const MEETING_STATES = {
   IDLE: 'IDLE',
   INIT: 'INIT',
@@ -328,55 +194,11 @@ function isMeetingGroupSessionKey(sessionKey) {
   return isMeetingA2ASessionKey(sessionKey);
 }
 
-function parseMeetingMentions(text, roster, moderatorAgentId) {
-  const raw = String(text || '');
-  const results = [];
-  const seen = new Set();
-  const byId = new Map();
-  for (const entry of roster || []) {
-    byId.set(entry.agentId, entry);
-  }
-
-  // 只认 agentId：@mo_bao；纯中文 @墨宝 不会 relay
-  // 兼容 @墨宝（mo_bao）——从括号里提取 agentId
-  const patterns = [
-    /@([a-zA-Z0-9_-]+)/g,
-    /@[^\s@，。！？；：、]*[（(]([a-zA-Z0-9_-]+)[）)]/g,
-  ];
-
-  for (const regex of patterns) {
-    regex.lastIndex = 0;
-    let match;
-    while ((match = regex.exec(raw)) !== null) {
-      const agentId = match[1].trim();
-      if (!agentId || agentId === moderatorAgentId) continue;
-      const entry = byId.get(agentId);
-      if (!entry || seen.has(entry.agentId)) continue;
-      seen.add(entry.agentId);
-      results.push({
-        agentId: entry.agentId,
-        label: entry.label || entry.agentId,
-        instruction: raw.trim(),
-      });
-    }
-  }
-  return results;
-}
-
 function meetingRequirementText(requirements, title) {
   if (!requirements) return '';
   const text = String(requirements[title] || '').trim();
   if (!text) throw new Error(`会议要求缺少：${title}`);
   return text;
-}
-
-function moderatorRequirementBlock(requirements, speechKind, noRepeatPastTopics) {
-  if (!requirements) return '';
-  const titles = ['主持过程中的要求'];
-  if (speechKind === 'round_summary') titles.push('当轮总结');
-  if (speechKind === 'final_summary') titles.push('最终总结');
-  if (noRepeatPastTopics) titles.push('往期主题');
-  return titles.map((title) => meetingRequirementText(requirements, title)).join('\n\n');
 }
 
 function draftAttachmentBlocks(draft, savedDraft) {
@@ -446,161 +268,12 @@ function buildParticipantGroupPrompt({
   ].filter(Boolean).join('\n');
 }
 
-function getLastParticipantAgentId(messages) {
-  if (!Array.isArray(messages)) return null;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (msg.streaming) continue;
-    if (msg.who === 'them' && msg.speakerAgentId) {
-      return msg.speakerAgentId;
-    }
-  }
-  return null;
-}
-
-/** 按议事名单顺序，建议下一位（刚发完言者的下一名） */
-function getSuggestedNextParticipant(roster, lastParticipantAgentId) {
-  if (!Array.isArray(roster) || roster.length === 0) return null;
-  if (!lastParticipantAgentId) return roster[0];
-  const ids = roster.map((r) => r.agentId);
-  const idx = ids.indexOf(lastParticipantAgentId);
-  if (idx < 0) return roster[0];
-  return roster[(idx + 1) % roster.length];
-}
-
-/** 主持在纠正/自省时误写的 @，不应触发 relay */
-function isRepickMention(text, agentId) {
-  const raw = String(text || '');
-  if (!agentId || !raw.includes(`@${agentId}`)) return false;
-  const lines = raw.split(/\r?\n/);
-  for (const line of lines) {
-    if (!line.includes(`@${agentId}`)) continue;
-    if (/往期主题重复|不得再定|请重选|要求重选/.test(line)) return true;
-  }
-  return false;
-}
-
-function hasCountableParticipantSpeech(messages, agentId) {
-  return (messages || []).some((msg) => (
-    msg.who === 'them' && msg.speakerAgentId === agentId && !msg.excludeFromRound
-  ));
-}
-
-function hasUsedRepick(messages, agentId) {
-  return (messages || []).some((msg) => (
-    msg.who === 'them' && msg.speakerAgentId === agentId && msg.excludeFromRound
-  ));
-}
-
-function excludeLatestParticipantSpeech(messages, agentId) {
-  if (!Array.isArray(messages) || !agentId) return false;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (msg.who === 'them' && msg.speakerAgentId === agentId && !msg.excludeFromRound) {
-      msg.excludeFromRound = true;
-      return true;
-    }
-  }
-  return false;
-}
-
-function isCorrectionMention(text, agentId) {
-  const raw = String(text || '');
-  if (!raw.includes(`@${agentId}`)) return false;
-  const lines = raw.split(/\r?\n/);
-  for (const line of lines) {
-    if (!line.includes(`@${agentId}`)) continue;
-    if (/(不对|又错了|误派|纠正|重新派|错了|误触|抱歉|对不起|我不该|连发.*错|不是.*@|真正的派发|只发\s*@)/.test(line)) {
-      return true;
-    }
-    if (new RegExp(`@${agentId}[^\\n]{0,48}(→|->|应为|应该是|换成)`, 'i').test(line)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function hasParticipantReplyAfter(messages, messageIndex, agentId) {
-  if (!Array.isArray(messages) || messageIndex < 0 || !agentId) return false;
-  for (let i = messageIndex + 1; i < messages.length; i += 1) {
-    const msg = messages[i];
-    if (msg.streaming) continue;
-    if (msg.who === 'them' && msg.speakerAgentId === agentId) return true;
-  }
-  return false;
-}
-
-function shouldSkipRelayMention(
-  text,
-  agentId,
-  messages,
-  moderatorAgentId,
-  messageIndex = -1,
-  roster = null,
-  roundCount = 2,
-  options = {},
-) {
-  if (!agentId || agentId === moderatorAgentId) return true;
-  if (messageIndex >= 0 && hasParticipantReplyAfter(messages, messageIndex, agentId)) {
-    return true;
-  }
-  if (options.noRepeatPastTopics
-    && isRepickMention(text, agentId)
-    && hasCountableParticipantSpeech(messages, agentId)) {
-    return hasUsedRepick(messages, agentId);
-  }
-  if (isCorrectionMention(text, agentId)) return true;
-  if (Array.isArray(roster) && roster.length > 0
-    && hasParticipantSpokenActiveRound(messages, roster, agentId, roundCount)) {
-    return true;
-  }
-  return false;
-}
-
-/** 一条主持发言里可能有多个 @（列名单）；取正文中第一个有效 @（按出现顺序，不是名单排序） */
-function pickRelayMention(
-  text,
-  mentions,
-  messages,
-  roster,
-  moderatorAgentId,
-  messageIndex = -1,
-  roundCount = 2,
-  options = {},
-) {
-  if (!Array.isArray(mentions) || mentions.length === 0) return null;
-  for (const mention of mentions) {
-    if (shouldSkipRelayMention(
-      text,
-      mention.agentId,
-      messages,
-      moderatorAgentId,
-      messageIndex,
-      roster,
-      roundCount,
-      options,
-    )) {
-      continue;
-    }
-    return mention;
-  }
-  return null;
-}
-
-function markModeratorMessageMentionsProcessed(messageIndex, text, roster, moderatorAgentId, processed) {
-  const mentions = parseMeetingMentions(text, roster, moderatorAgentId);
-  for (const mention of mentions) {
-    processed.add(`${messageIndex}:${mention.agentId}`);
-  }
-}
-
 function readingReportRuleLines(readingReport) {
   const path = String(readingReport || '').trim();
   if (!path) return [];
   return [
-    `- **先读报告（硬约束）**：文件路径 \`${path}\`。该路径在 OpenClaw 网关所在机器上，不是开会的人自己电脑上的路径。`,
-    '- 所有 Agent（主持与全体议事）在开始发言前，务必先读取并仔细阅读该文件的全文。未读完全文不得发言。不得只看文件名、摘要或片段。',
-    '- 主持每次 @ 派发时，必须在同一条派发里明确要求对方先读完该文件再发言。',
+    `- 阅读报告：\`${path}\`。该路径在 OpenClaw 网关所在机器上，不是开会的人自己电脑上的路径。`,
+    '- 首次发言前读一次全文。之后不要重复读取，除非上下文里已经找不到报告内容。',
   ];
 }
 
@@ -693,228 +366,6 @@ function moderatorNoRepeatRules() {
   ].join('\n');
 }
 
-function buildModeratorDispatchHint(roster, messages, { noRepeatPastTopics = false } = {}) {
-  const lastId = getLastParticipantAgentId(messages);
-  const lastEntry = roster.find((r) => r.agentId === lastId);
-  const next = getSuggestedNextParticipant(roster, lastId);
-  const parts = [];
-  if (lastEntry && noRepeatPastTopics) {
-    parts.push(`上一位刚发完言：${lastEntry.label} (@${lastEntry.agentId})。若其选择与往期主题是同一件事，单独一行写 @${lastEntry.agentId} 和「往期主题重复」，要求重选（同一轮只此一次）。否则请勿再次 @ 同一人。`);
-  } else if (lastEntry) {
-    parts.push(`上一位刚发完言：${lastEntry.label} (@${lastEntry.agentId})——**请勿再次 @ 同一人**（纠正错误时也勿写 @，用纯文字 agentId 即可）`);
-  }
-  if (next) {
-    parts.push(`按名单顺序建议下一位：${next.label} (@${next.agentId})`);
-  }
-  return parts.join('\n');
-}
-
-function buildModeratorContinuePrompt({
-  transcript,
-  lastSpeakerLabel,
-  roster,
-  spokenAgentIds = [],
-  messages = [],
-  roundCount = 2,
-  moderatorAgentId = '',
-  speechKind = 'dispatch',
-  softChars = MEETING_MODERATOR_SOFT_CHARS,
-  hardChars = MEETING_MODERATOR_HARD_CHARS,
-  noRepeatPastTopics = false,
-  requirements = null,
-} = {}) {
-  const remaining = resolveRoundDispatchState(messages, roster, roundCount).remaining;
-  const dispatchHint = buildModeratorDispatchHint(roster, messages, { noRepeatPastTopics });
-  const lastFromTranscript = resolveLastParticipantLabel(roster, messages);
-  const lastLabel = lastFromTranscript || lastSpeakerLabel;
-  const rounds = normalizeRoundCount(roundCount);
-  const roundWord = roundCountLabel(rounds);
-  const summaryHint = speechKind === 'final_summary'
-    ? `- 全员已发言：作 **最终总结**（只写结论和分歧，不要派活），${meetingAdjournInstruction()}；**勿 @ 任何人**。`
-    : (speechKind === 'round_summary'
-      ? (noRepeatPastTopics
-        ? '- 若上一位的选择与往期主题是同一件事，先不要总结；单独一行 @ 该 agent 并写「往期主题重复」，要求重选。否则按 **当轮总结格式（仅结论）** 收束，**然后** @ 名单第一位开始下一轮；总结正文里不要 @；'
-        : '- 本轮所有人已发言完毕：请按 **当轮总结格式（仅结论）** 收束，**然后** @ 名单第一位开始下一轮；总结正文里不要 @；')
-      : '- 若本轮按名单尚未派完，请 @ **下一位** 议事 Agent（**必须**用 agentId，如 @nai_pang；@墨宝 无效）；');
-  const fileRules = moderatorRequirementBlock(requirements, speechKind, noRepeatPastTopics);
-  return [
-    '[系统 · QiziShell]',
-    lastLabel
-      ? `上一位议事 Agent（${lastLabel}）已在群聊中发言完毕。`
-      : '上一位议事 Agent 已在群聊中发言完毕。',
-    '（以上依据当前群聊记录最后一条议事 Agent 发言判定。）',
-    '请继续主持会议。硬约束：',
-    fileRules || moderatorSpeechGuidance(speechKind, softChars, hardChars),
-    fileRules ? '' : (noRepeatPastTopics
-      ? '- **每条发言只 @ 一位** agentId；驳回往期主题时，`@agentId` 和「往期主题重复」必须在同一行，才会转发重选；'
-      : '- **每条发言只 @ 一位** agentId；QiziShell 会对每个 @agentId 自动 relay——纠正派发时**不要**写 @（写 nai_pang 等纯文字即可）；'),
-    fileRules ? '' : '- **派发范围**：只问本次议题要拍板的那一件事，不要按岗位追问写稿、剪辑、配音、收料时长或出片时间；',
-    summaryHint,
-    speechKind === 'dispatch'
-      ? '- 若本轮所有人已各发言一次，请作 **当轮总结（仅结论，见格式块）**，然后 @ 名单第一位开始下一轮反馈；'
-      : '',
-    !fileRules && noRepeatPastTopics ? moderatorNoRepeatRules() : '',
-    `- 共 ${rounds} 轮；结束后最终总结，${meetingAdjournInstruction()}；**勿 @ 任何人**。`,
-    '一次只 @ 一位 Agent。',
-    dispatchHint ? `\n${dispatchHint}` : '',
-    remaining.length
-      ? `\n（本轮统计）尚未发言：${remaining.map((r) => `${r.label} (@${r.agentId})`).join('、')}`
-      : '\n（本轮统计）所有议事 Agent 已各发言一次——请作当轮总结或 @ 下一位开始新一轮反馈。',
-    '',
-    '## 当前群聊记录',
-    transcript || '（暂无）',
-  ].filter(Boolean).join('\n');
-}
-
-function buildModeratorIdleWatchdogPrompt({
-  transcript,
-  roster,
-  spokenAgentIds = [],
-  messages = [],
-  roundCount = 2,
-  speechKind = 'dispatch',
-  softChars = MEETING_MODERATOR_SOFT_CHARS,
-  hardChars = MEETING_MODERATOR_HARD_CHARS,
-  strike = 1,
-  maxStrikes = 3,
-  idleMs = 0,
-  noRepeatPastTopics = false,
-  requirements = null,
-} = {}) {
-  const spoken = new Set(spokenAgentIds);
-  const remaining = (roster || []).filter((entry) => !spoken.has(entry.agentId));
-  const dispatchHint = buildModeratorDispatchHint(roster, messages, { noRepeatPastTopics });
-  const next = getSuggestedNextParticipant(roster, getLastParticipantAgentId(messages));
-  const rounds = normalizeRoundCount(roundCount);
-  const idleMin = Math.max(1, Math.round(idleMs / 60_000));
-  const fileRules = moderatorRequirementBlock(requirements, speechKind, noRepeatPastTopics);
-  const actionHint = speechKind === 'final_summary'
-    ? `作 **最终总结**，${meetingAdjournInstruction()}；**勿 @ 任何人**。`
-    : (speechKind === 'round_summary'
-      ? (noRepeatPastTopics
-        ? '若上一位与往期主题重复，先单独一行 @ 该 agent 并写「往期主题重复」要求重选；否则按 **当轮总结格式（仅结论）** 收束，**然后** @ 名单第一位开始下一轮反馈。'
-        : '请按 **当轮总结格式（仅结论）** 收束，**然后** @ 名单第一位开始下一轮反馈。')
-      : (next
-        ? `请立即 @：@${next.agentId}（${next.label}）`
-        : (remaining.length
-          ? `请 @ 以下尚未发言的议事 Agent 之一：${remaining.map((r) => `@${r.agentId}（${r.label}）`).join('、')}`
-          : '请 @ 下一位议事 Agent 或作本轮总结。')));
-  return [
-    '[系统 · QiziShell]',
-    `⚠️ 已约 ${idleMin} 分钟无任何议事 Agent 新发言（空闲提醒 ${strike}/${maxStrikes}）。`,
-    '会议仍在进行：请主动推进——**必须**在正文里写 @agentId（如 @mo_bao）才会触发 relay。',
-    fileRules || moderatorSpeechGuidance(speechKind, softChars, hardChars),
-    actionHint,
-    strike >= maxStrikes
-      ? '若仍无法推进，下一条系统消息将要求你强制最终总结并结束会议。'
-      : '',
-    !fileRules && noRepeatPastTopics ? moderatorNoRepeatRules() : '',
-    `共 ${rounds} 轮；结束后 ${meetingAdjournInstruction()}，勿 @ 任何人。`,
-    fileRules ? '' : (noRepeatPastTopics
-      ? '一次只 @ 一位 Agent。驳回往期主题时，@ 必须和「往期主题重复」写在同一行。'
-      : '一次只 @ 一位 Agent；纠正错误时正文里不要写 @。'),
-    dispatchHint ? `\n${dispatchHint}` : '',
-    '',
-    '## 当前群聊记录',
-    transcript || '（暂无）',
-  ].filter(Boolean).join('\n');
-}
-
-function buildModeratorForceFinalSummaryPrompt({
-  transcript,
-  roster,
-  spokenAgentIds = [],
-  messages = [],
-  roundCount = 2,
-  softChars = MEETING_MODERATOR_FINAL_SOFT_CHARS,
-  hardChars = MEETING_MODERATOR_FINAL_HARD_CHARS,
-  idleMs = 0,
-  endReason = '长时间无议事 Agent 反馈',
-  noRepeatPastTopics = false,
-  requirements = null,
-} = {}) {
-  const idleMin = Math.max(1, Math.round(idleMs / 60_000));
-  const rounds = normalizeRoundCount(roundCount);
-  const dispatchHint = buildModeratorDispatchHint(roster, messages, { noRepeatPastTopics });
-  const fileRules = moderatorRequirementBlock(requirements, 'final_summary', noRepeatPastTopics);
-  return [
-    '[系统 · QiziShell]',
-    `⚠️ 已连续提醒仍无议事 Agent 新发言（约 ${idleMin} 分钟），**必须立即强制收尾**。`,
-    `提前结束原因（须写入总结正文）：${endReason}`,
-    '硬约束：',
-    fileRules || moderatorSpeechGuidance('final_summary', softChars, hardChars),
-    fileRules ? '' : '- 按 **最终总结格式（仅结论与分歧，不要派活）** 输出；',
-    '- 总结中**明确写出**上述提前结束原因；',
-    `- ${meetingAdjournInstruction()}；`,
-    fileRules ? '' : '- **不要 @ 任何人**。若会前选了接收人，只转给这个系统指定的 agent 去执行。',
-    !fileRules && noRepeatPastTopics ? '- 最终结论不得把往期主题再定为决定；拿不准时不要写进结论。' : '',
-    `- 共 ${rounds} 轮制；当前为强制提前结束，不必再等待未发言者。`,
-    dispatchHint ? `\n${dispatchHint}` : '',
-    '',
-    '## 当前群聊记录',
-    transcript || '（暂无）',
-  ].filter(Boolean).join('\n');
-}
-
-function buildModeratorIdlePrompt({
-  transcript,
-  roster,
-  spokenAgentIds = [],
-  messages = [],
-  roundCount = 2,
-  speechKind = 'dispatch',
-  softChars = MEETING_MODERATOR_SOFT_CHARS,
-  hardChars = MEETING_MODERATOR_HARD_CHARS,
-  noRepeatPastTopics = false,
-  requirements = null,
-} = {}) {
-  const spoken = new Set(spokenAgentIds);
-  const remaining = (roster || []).filter((entry) => !spoken.has(entry.agentId));
-  const dispatchHint = buildModeratorDispatchHint(roster, messages, { noRepeatPastTopics });
-  const next = getSuggestedNextParticipant(roster, getLastParticipantAgentId(messages));
-  const rounds = normalizeRoundCount(roundCount);
-  const fileRules = moderatorRequirementBlock(requirements, speechKind, noRepeatPastTopics);
-  if (speechKind === 'final_summary') {
-    return [
-      '[系统 · QiziShell]',
-      '当前处于**最终总结/收尾**阶段。',
-      '**本阶段不再向议事 Agent relay**。只写结论与分歧，不要派活，**勿写 @**。',
-      `若已发过最终总结，**只**回复一行 \`${MEETING_ADJOURN_KEYWORD}\`。`,
-      `若尚未总结，作 **最终总结** 并 ${meetingAdjournInstruction()}；**勿 @ 任何人**。`,
-      fileRules || moderatorSpeechGuidance('final_summary', softChars, hardChars),
-      !fileRules && noRepeatPastTopics ? '- 最终结论不得把往期主题再定为决定；拿不准时不要写进结论。' : '',
-      `共 ${rounds} 轮；结束后 ${meetingAdjournInstruction()}，勿 @ 任何人。`,
-      '',
-      '## 当前群聊记录',
-      transcript || '（暂无）',
-    ].filter(Boolean).join('\n');
-  }
-  const actionHint = speechKind === 'round_summary'
-    ? (noRepeatPastTopics
-      ? '若上一位与往期主题重复，先单独一行 @ 该 agent 并写「往期主题重复」要求重选；否则按 **当轮总结格式（仅结论）** 收束，**然后** @ 名单第一位开始下一轮反馈。'
-      : '请按 **当轮总结格式（仅结论）** 收束，**然后** @ 名单第一位开始下一轮反馈。')
-    : (next
-      ? `建议现在 @：@${next.agentId}（${next.label}）`
-      : (remaining.length
-        ? `建议 @ 以下议事 Agent 之一：${remaining.map((r) => `@${r.agentId}（${r.label}）`).join('、')}`
-        : '请 @ 下一位议事 Agent 或作本轮总结。'));
-  return [
-    '[系统 · QiziShell]',
-    '你的上一条发言里没有可被 relay 识别的 @（**必须**写 @agentId，例如 @mo_bao）。',
-    fileRules || moderatorSpeechGuidance(speechKind, softChars, hardChars),
-    actionHint,
-    `共 ${rounds} 轮；结束后 ${meetingAdjournInstruction()}，勿 @ 任何人。`,
-    fileRules ? '' : (noRepeatPastTopics
-      ? '一次只 @ 一位 Agent。驳回往期主题时，@ 必须和「往期主题重复」写在同一行。'
-      : '一次只 @ 一位 Agent；纠正错误时正文里不要写 @。'),
-    !fileRules && noRepeatPastTopics ? moderatorNoRepeatRules() : '',
-    dispatchHint ? `\n${dispatchHint}` : '',
-    '',
-    '## 当前群聊记录',
-    transcript || '（暂无）',
-  ].filter(Boolean).join('\n');
-}
-
 function isMeetingCompleteText(text) {
   return isMeetingClosingMessage(text);
 }
@@ -965,54 +416,7 @@ function isStrongMeetingClosingMessage(text) {
   return hasMeetingAdjournedMarker(text);
 }
 
-function hasUnprocessedModeratorMentions(messages, roster, processed, moderatorAgentId) {
-  if (!Array.isArray(messages)) return false;
-  for (let i = 0; i < messages.length; i += 1) {
-    const msg = messages[i];
-    if (msg.streaming) continue;
-    if (msg.speakerLabel === '任务书') continue;
-    if (msg.speakerAgentId !== moderatorAgentId) continue;
-    const text = msg?.text || '';
-    if (!text.trim()) continue;
-    const mentions = parseMeetingMentions(text, roster, moderatorAgentId);
-    for (const mention of mentions) {
-      if (!processed.has(`${i}:${mention.agentId}`)) return true;
-    }
-  }
-  return false;
-}
-
 /** 主持收尾：派活/总结里的 @ 仅是指派说明，不触发议事 relay */
-function isModeratorClosingMessage(text, roster, moderatorAgentId, roundCount = 3, messages = []) {
-  if (isModeratorPostCloseStub(text)) return true;
-  return isMeetingClosingMessage(text, roundCount);
-}
-
-function findFirstClosingModeratorIndex(messages, moderatorAgentId, roster, roundCount = 3) {
-  if (!Array.isArray(messages) || !moderatorAgentId) return -1;
-  for (let i = 0; i < messages.length; i += 1) {
-    const msg = messages[i];
-    if (msg.speakerLabel === '任务书') continue;
-    if (msg.speakerAgentId !== moderatorAgentId) continue;
-    if (msg.streaming) continue;
-    if (isModeratorClosingMessage(msg.text, roster, moderatorAgentId, roundCount, messages)) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-function hasClosingModeratorMessage(messages, moderatorAgentId) {
-  if (!Array.isArray(messages)) return false;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const msg = messages[i];
-    if (msg.speakerLabel === '任务书') continue;
-    if (msg.speakerAgentId !== moderatorAgentId) continue;
-    if (msg.streaming) continue;
-    return hasMeetingAdjournedMarker(msg?.text);
-  }
-  return false;
-}
 
 function extractJsonFromText(raw) {
   const text = String(raw || '').trim();
@@ -1085,7 +489,8 @@ function validateModeratorSummary(parsed, { round, finalRound = false } = {}) {
   return { ok: true, data: parsed };
 }
 
-const PRIOR_TOPIC_SUMMARY_CHARS = 2500;
+const PRIOR_TOPIC_SUMMARY_CHARS = 800;
+const PRIOR_TOPIC_PARTICIPANT_LINE_CHARS = 120;
 const PRIOR_TOPIC_MAX_ENTRIES = 8;
 
 function formatPriorTopicDate(iso) {
@@ -1133,11 +538,182 @@ function buildPriorTopicsSection(entries, { emptyNote = true } = {}) {
   ].filter(Boolean).join('\n');
 }
 
+function clipPriorTopicLine(text) {
+  const line = String(text || '').split(/\r?\n/).map((item) => item.trim()).find(Boolean) || '';
+  if (line.length <= PRIOR_TOPIC_PARTICIPANT_LINE_CHARS) return line;
+  return `${line.slice(0, PRIOR_TOPIC_PARTICIPANT_LINE_CHARS)}…`;
+}
+
+function buildPriorTopicLinesForParticipant(entries) {
+  return listPriorTopicEntries(entries).slice(0, PRIOR_TOPIC_MAX_ENTRIES).map((entry) => {
+    const date = formatPriorTopicDate(entry.finishedAt);
+    return `- ${date} ${clipPriorTopicLine(entry.finalSummary)}`.trim();
+  }).join('\n');
+}
+
+function parseRepeatAgentIds(text, roster) {
+  const lines = String(text || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const last = lines[lines.length - 1] || '';
+  const match = last.match(/^重复[:：]\s*(.+)$/);
+  if (!match) return [];
+  const body = match[1].trim();
+  if (!body || body === '无' || /^none$/i.test(body)) return [];
+  const allowed = new Set((roster || []).map((entry) => entry.agentId));
+  const ids = [];
+  const seen = new Set();
+  for (const token of body.split(/[,，、\s]+/)) {
+    const id = token.trim();
+    if (!id || !allowed.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+function stripMeetingAdjournedLine(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  if (lines.length && hasMeetingAdjournedMarker(lines.join('\n'))) lines.pop();
+  return lines.join('\n').trim();
+}
+
+function buildModeratorOpeningPrompt({
+  topic,
+  draft,
+  goal = '',
+  readingReport = '',
+  roundCount = 2,
+  moderator,
+  participants,
+  noRepeatPastTopics = false,
+  priorTopicSummaries = [],
+}) {
+  const rounds = normalizeRoundCount(roundCount);
+  const roster = (participants || []).map((entry) => (
+    `- ${entry.label || entry.agentId}（${entry.agentId}）`
+  )).join('\n');
+  const lines = [
+    '【QiziShell 会议模式 · 启动任务书】',
+    '你是主持。只负责开场和总结，不发表议事观点，不派活。',
+    '发言顺序由系统安排。不要 @ 任何人，不要调用 sessions_send。',
+    `开场建议 ${MEETING_MODERATOR_SOFT_CHARS} 字以内，硬上限 ${MEETING_MODERATOR_HARD_CHARS} 字。`,
+    '立刻用文字回复。没有写明阅读报告时，不要调用任何工具。',
+    '',
+    `## 议题\n${String(topic || '').trim()}`,
+    '',
+    `## 讨论底稿\n${String(draft || '').trim() || '无'}`,
+  ];
+  if (String(goal || '').trim()) {
+    lines.push('', `## 期望结论方向\n${String(goal).trim()}`);
+  }
+  lines.push('', `共 ${rounds} 轮。每轮全体议事发言后你写当轮总结，最后一轮改为最终总结。`);
+  lines.push('', '## 议事名单', roster || '（无）');
+  lines.push('', `主持：${moderator?.label || moderator?.agentId}（${moderator?.agentId}）`);
+  if (String(readingReport || '').trim()) {
+    lines.push('', ...readingReportRuleLines(readingReport), '开场前可以读这一次，读完马上开场。');
+  }
+  if (noRepeatPastTopics) {
+    lines.push('', buildPriorTopicsSection(priorTopicSummaries));
+    lines.push('与往期主题相同的选择不要写进总结。');
+  }
+  lines.push('', '现在用一段开场宣布议题和名单。不要派发，不要 @。');
+  return lines.join('\n');
+}
+
+function buildModeratorSummaryPrompt({
+  final = false,
+  round = 1,
+  deltaText = '',
+  noRepeatPastTopics = false,
+} = {}) {
+  const lines = final
+    ? [
+      '请写最终总结。只写已经决定的结论和仍未定的分歧，不要派活，不要复述谁说了什么。',
+      '按这个顺序，每项一行：',
+      '最终总结',
+      '**结论** …',
+      '**分歧/风险** …（无则写无）',
+    ]
+    : [
+      `请写第 ${round} 轮总结。只写共识、分歧和下轮要验证的一点。`,
+      '不要派活，不要复述谁说了什么。',
+      '**共识** …',
+      '**分歧** …（无则写无）',
+      '**下轮焦点** …',
+    ];
+  if (noRepeatPastTopics) {
+    lines.push('若有人的选择与往期主题是同一件事，不要写进结论。');
+    lines.push('最后一行单独写：重复：agentId,agentId');
+    lines.push('没有重复就写：重复：无');
+  }
+  lines.push('下面是本轮新增发言。');
+  return [...lines, '', deltaText || '（本轮没有新的发言）'].join('\n');
+}
+
+function buildParticipantFirstPrompt({
+  topic,
+  draft,
+  agentId,
+  agentLabel,
+  roundCount = 2,
+  noRepeatPastTopics = false,
+  priorTopicSummaries = [],
+  readingReport = '',
+  softChars = MEETING_PARTICIPANT_SOFT_CHARS,
+  hardChars = MEETING_PARTICIPANT_HARD_CHARS,
+}) {
+  const lines = [
+    '【QiziShell 会议 · 你的发言】',
+    '你是议事 Agent，只回答这次议题要决定的那一件事。',
+    meetingSpeechGuidance(softChars, hardChars),
+    '直接用文字发言。除了下面要求的阅读报告，不要调用任何工具，不要写 memory，不要 @ 其他人。',
+    `你的 agentId：${agentId}（${agentLabel}）`,
+    `共 ${normalizeRoundCount(roundCount)} 轮。这是第 1 轮。`,
+    '',
+    `## 议题\n${String(topic || '').trim()}`,
+    '',
+    `## 讨论底稿\n${String(draft || '').trim() || '无'}`,
+  ];
+  if (String(readingReport || '').trim()) {
+    lines.push('', ...readingReportRuleLines(readingReport));
+  }
+  if (noRepeatPastTopics) {
+    const list = buildPriorTopicLinesForParticipant(priorTopicSummaries);
+    lines.push('', '已定主题（不要再选这些，换个说法也算重复）：', list || '（近 7 日没有已定主题）');
+  }
+  lines.push('', '请直接写出你的发言。');
+  return lines.join('\n');
+}
+
+function buildParticipantFollowPrompt({ round, summaryText }) {
+  return [
+    `第 ${round} 轮请针对下面这份主持总结反馈。`,
+    '只写你的判断，不要重复上一轮的原话，不要调用工具，不要写 memory。',
+    '',
+    summaryText || '（没有看到上一轮总结）',
+  ].join('\n');
+}
+
+function buildParticipantRepickPrompt({ summaryText }) {
+  return [
+    '你刚才的选择与往期主题重复。请另选一个，不要再选已定主题。',
+    '直接用文字发言，不要调用工具。',
+    '',
+    summaryText || '',
+  ].join('\n');
+}
+
 function extractMeetingFinalSummaryText(record) {
   if (String(record?.state || '').trim() === 'CANCELLED') return '';
   const messages = record?.transcript;
   const moderatorAgentId = record?.moderatorAgentId;
   if (!Array.isArray(messages) || !moderatorAgentId) return '';
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (msg?.kind === 'final_summary' && String(msg.text || '').trim()) {
+      return String(msg.text).trim();
+    }
+  }
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const msg = messages[i];
     if (!msg || msg.streaming) continue;
@@ -1157,7 +733,7 @@ function buildReadingReportBlock(readingReport) {
     '## 阅读报告',
     path,
     '该路径在 OpenClaw 网关所在机器上，不是开会的人自己电脑上的路径。',
-    '硬约束：所有 Agent（主持与全体议事）在开始发言前，务必先读取并仔细阅读该文件的全文。未读完全文不得发言。不得只看文件名、摘要或片段。主持每次派发时，也要明确要求对方先读完该文件再发言。',
+    '首次发言前读一次全文。之后不要重复读取，除非上下文里已经找不到报告内容。',
   ].join('\n');
 }
 
@@ -1416,47 +992,30 @@ module.exports = {
   roundCountLabel,
   meetingSpeechGuidance,
   meetingSummaryGuidance,
-  moderatorSpeechGuidance,
-  resolveModeratorSpeechMode,
-  resolveRoundDispatchState,
-  capModeratorSpeech,
   capMeetingSpeech,
   truncateMeetingSpeech,
   computeMaxRelayTurns,
   resolveRosterLabel,
-  resolveLastParticipantLabel,
   buildMeetingSessionKey,
   isMeetingA2ASessionKey,
   isMeetingGroupSessionKey,
-  parseMeetingMentions,
-  getLastParticipantAgentId,
-  getSuggestedNextParticipant,
-  isCorrectionMention,
-  isRepickMention,
-  hasCountableParticipantSpeech,
-  hasUsedRepick,
-  excludeLatestParticipantSpeech,
-  shouldSkipRelayMention,
-  pickRelayMention,
-  markModeratorMessageMentionsProcessed,
   buildParticipantGroupPrompt,
-  buildModeratorContinuePrompt,
-  buildModeratorIdlePrompt,
-  buildModeratorIdleWatchdogPrompt,
-  buildModeratorForceFinalSummaryPrompt,
   MEETING_ADJOURN_KEYWORD,
   hasMeetingAdjournedMarker,
   meetingAdjournInstruction,
   isMeetingCompleteText,
   isMeetingClosingMessage,
-  isModeratorClosingMessage,
   isModeratorPostCloseStub,
-  findFirstClosingModeratorIndex,
-  hasUnprocessedModeratorMentions,
-  hasClosingModeratorMessage,
-  isFinalSummaryExpected,
   buildModeratorBriefingMessage,
   buildModeratorSpeakNowMessage,
+  buildModeratorOpeningPrompt,
+  buildModeratorSummaryPrompt,
+  buildParticipantFirstPrompt,
+  buildParticipantFollowPrompt,
+  buildParticipantRepickPrompt,
+  buildPriorTopicLinesForParticipant,
+  parseRepeatAgentIds,
+  stripMeetingAdjournedLine,
   buildMeetingRequirementSections,
   buildPriorTopicsSection,
   extractMeetingFinalSummaryText,
