@@ -175,6 +175,13 @@ function presetFromMarkdown(markdown, id) {
   };
 }
 
+function customRequirementsForSave(raw, existingPreset) {
+  if (raw && Object.prototype.hasOwnProperty.call(raw, 'customRequirements')) {
+    return String(raw.customRequirements ?? '').trim();
+  }
+  return String(existingPreset?.customRequirements || '').trim();
+}
+
 function extractCustomRequirements(markdown) {
   const body = String(markdown || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
   const marker = '\n## 自定义要求';
@@ -223,6 +230,7 @@ module.exports = {
   MEETING_RULES_VERSION,
   meetingPresetId,
   buildMeetingPresetMarkdown,
+  customRequirementsForSave,
   presetFromMarkdown,
   parseMeetingRequirementSections,
   unsavedMeetingParameters,

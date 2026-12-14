@@ -131,14 +131,6 @@ function capMeetingSpeech(text, hardMax) {
   return `${t.slice(0, limit).trim()}\n\n（篇幅超限，已截断）`;
 }
 
-function computeMaxRelayTurns(config) {
-  const rounds = normalizeRoundCount(config?.roundCount);
-  const participants = Array.isArray(config?.participantAgentIds)
-    ? config.participantAgentIds.length
-    : 1;
-  return rounds * Math.max(participants, 1) * 3 + 10;
-}
-
 function buildMeetingSessionKey(agentId, meetingId) {
   const id = String(meetingId || '').trim();
   if (!id) throw new Error('缺少 meetingId');
@@ -151,80 +143,6 @@ function isMeetingA2ASessionKey(sessionKey) {
     && sessionKey.includes(`:${MEETING_A2A_NAMESPACE}:${MEETING_ID_PREFIX}`);
 }
 
-function meetingRequirementText(requirements, title) {
-  if (!requirements) return '';
-  const text = String(requirements[title] || '').trim();
-  if (!text) throw new Error(`会议要求缺少：${title}`);
-  return text;
-}
-
-function draftAttachmentBlocks(draft, savedDraft) {
-  const current = String(draft || '').trim();
-  const saved = String(savedDraft || '').trim();
-  const blocks = ['## 本次讨论底稿', current || '无'];
-  if (saved && saved !== current) {
-    blocks.push('', '## 已保存的讨论底稿', saved);
-  }
-  return blocks.join('\n');
-}
-
-function buildParticipantGroupPrompt({
-  topic,
-  draft,
-  savedDraft = '',
-  agentId,
-  agentLabel,
-  instruction,
-  transcript,
-  groupSessionKey,
-  noRepeatPastTopics = false,
-  priorTopicSummaries = [],
-  softChars = MEETING_PARTICIPANT_SOFT_CHARS,
-  hardChars = MEETING_PARTICIPANT_HARD_CHARS,
-  requirements = null,
-  readingReport = '',
-}) {
-  const priorBlock = buildPriorTopicsSection(priorTopicSummaries, { emptyNote: false });
-  const fileRules = requirements
-    ? [
-      meetingRequirementText(requirements, '议事发言要求'),
-      noRepeatPastTopics ? meetingRequirementText(requirements, '往期主题') : '',
-    ].filter(Boolean).join('\n\n')
-    : '';
-  return [
-    '【QiziShell 会议 · 你的发言轮次】',
-    '',
-    fileRules || [
-      '你正在一场 **会议群聊** 中发言（由 QiziShell 展示给老大）。硬约束：',
-      '- 只回答本次议题要决定的那一件事。判断理由可以带上，但不要展开议题没要求的工序（写稿、剪辑、配音、发布、排期）；',
-      meetingSpeechGuidance(softChars, hardChars),
-      '- 你的回复会出现在 **会议群聊界面**，不要尝试 sessions_send 或私聊其他 Agent；',
-      '- **不要**在发言末尾 @ 下一位 Agent——由主持 Agent 统一派发，你只需完成自己的论述；',
-      '- 只发表一次性完整意见，不要代笔其他 Agent；',
-      '- 不要输出 JSON，用自然语言直接发言。',
-      `- 会议参数 · 不可与往日主题重复：${noRepeatPastTopics ? 'true' : 'false'}`,
-      priorBlock ? '- 不得再选下方「往期主题」里已经定过的主题；换标题、换角度、换说法仍算同一主题。拿不准时当成不重复，照常说出你的选择。' : '',
-    ].filter(Boolean).join('\n'),
-    '',
-    `本次会议隔离 session：\`${groupSessionKey}\`（不是你的 main 私聊）`,
-    `你的 agentId：\`${agentId}\`（${agentLabel}）`,
-    '',
-    savedReadingReportSection(requirements),
-    `## 议题\n${topic.trim()}`,
-    '',
-    draftAttachmentBlocks(draft, savedDraft),
-    priorBlock ? `\n${priorBlock}` : '',
-    '',
-    '## 当前群聊记录',
-    transcript || '（暂无）',
-    '',
-    '## 本轮对你的要求',
-    instruction.trim(),
-    '',
-    '请直接输出你在群里的发言正文：',
-  ].filter(Boolean).join('\n');
-}
-
 function readingReportRuleLines(readingReport) {
   const path = String(readingReport || '').trim();
   if (!path) return [];
@@ -232,95 +150,6 @@ function readingReportRuleLines(readingReport) {
     `- 阅读报告：\`${path}\`。该路径在 OpenClaw 网关所在机器上，不是开会的人自己电脑上的路径。`,
     '- 首次发言前读一次全文。之后不要重复读取，除非上下文里已经找不到报告内容。',
   ];
-}
-
-function savedReadingReportSection(requirements) {
-  const text = String(requirements?.['阅读报告'] || '').trim();
-  if (!text) return '';
-  return `## 阅读报告\n${text}`;
-}
-
-function buildMeetingRequirementSections(readingReport = '') {
-  const ruleBlock = readingReportRuleLines(readingReport);
-  const readingRules = ruleBlock.length ? [...ruleBlock, ''] : [];
-  return [
-    '## 篇幅与收尾',
-    `- 议事建议 ${MEETING_PARTICIPANT_SOFT_CHARS} 字，硬上限 ${MEETING_PARTICIPANT_HARD_CHARS}`,
-    `- 主持派发建议 ${MEETING_MODERATOR_SOFT_CHARS} 字，硬上限 ${MEETING_MODERATOR_HARD_CHARS}`,
-    `- 当轮总结建议 ${MEETING_MODERATOR_SUMMARY_SOFT_CHARS} 字，硬上限 ${MEETING_MODERATOR_SUMMARY_HARD_CHARS}`,
-    `- 最终总结建议 ${MEETING_MODERATOR_FINAL_SOFT_CHARS} 字，不截断`,
-    `- 散会：${meetingAdjournInstruction()}`,
-    '- 轮次以本文开头的 roundCount 为准（1、2 或 3）。',
-    '',
-    '## 主持启动任务书',
-    ...readingRules,
-    '硬约束（先看这里）：',
-    '- 立刻用文字回复。不要调用 exec、read、sessions_list、sessions_history，也不要排查会议程序、插件或数据库。',
-    '- 议题、底稿、名单和规则都已经写在这条消息里。不要再去打开别的文件。',
-    '- 只有这条消息写明了必须阅读的文件路径时，才可以读取那一个文件，读完马上开场。没写路径时，一个工具都不要用。',
-    '你现在是本次会议 **主持 Agent**。硬约束：',
-    '- 你只负责主持：派发（@ 指定议事 Agent 发言）、轮次总结、最终收尾。不要派活；若会前选了接收人，只转给这个系统指定的 agent 去执行；',
-    '- **不要**发表你自己的议事观点，也不要替其他 Agent 代笔；',
-    `- **篇幅**：派发/开场建议 ${MEETING_MODERATOR_SOFT_CHARS} 字内；**当轮总结**（仅结论）建议 ${MEETING_MODERATOR_SUMMARY_SOFT_CHARS} 字内；**最终总结**建议 ${MEETING_MODERATOR_FINAL_SOFT_CHARS} 字内；议事建议 ${MEETING_PARTICIPANT_SOFT_CHARS} 字内；`,
-    '- **总结铁律**：当轮/最终总结**只写结论**（共识、分歧），**禁止**派活、复述研讨过程、逐人回顾、发散新问题；',
-    '- 议事 Agent 之间 **互不可见** 彼此原文，只能看到你整理后的**结论型**轮次总结；',
-    '- **N 轮制**：每轮 @ 各议事 Agent 各发言一次 → 当轮总结；全部轮次结束后作最终总结，收尾 **勿 @ 任何人**。',
-    '- **派发语法（硬约束）**：只认 @agentId，例如 @mo_bao；**@墨宝 等中文名不会被 relay**；一次只 @ 一人；',
-    '- **纠正派发错误时**：正文里**不要**写 @agentId（用纯文字 agentId 即可），否则仍会 relay；',
-    '- **禁止**调用 sessions_send / sessions_spawn，**禁止**向任何 Agent 的 main 私聊发消息；只需在发言里 @；',
-    '- **派发范围（硬约束）**：每次 @ 只问本次议题要拍板的那一件事。不要按 IDENTITY.md 的岗位出题，不要问写稿、剪辑、配音、收料时长、出片时间、发布验收。',
-    '- **禁止派活**：最终总结只写决定了什么。不要安排写稿、剪辑、配音、发布、排期。若会前选了接收人，只转给这个系统指定的 agent 去执行。',
-    '',
-    '## 主持过程中的要求',
-    ...readingRules,
-    '继续主持、空闲提醒、没有识别到 @、强制收尾时都遵守：',
-    '- **每条发言只 @ 一位** agentId；纠正派发时**不要**写 @（写纯文字 agentId 即可）；',
-    '- 驳回往期主题时，`@agentId` 和「往期主题重复」必须在同一行，才会转发重选；',
-    '- **派发范围**：只问本次议题要拍板的那一件事，不要按岗位追问写稿、剪辑、配音、收料时长或出片时间；',
-    '- 本轮所有人已发言：按 **当轮总结格式（仅结论）** 收束，**然后** @ 名单第一位开始下一轮；总结正文里不要 @；',
-    '- 全部轮次结束后作 **最终总结**（只写结论和分歧，不要派活），然后写散会口令；**勿 @ 任何人**；',
-    '- 空闲时必须在正文里写 @agentId（如 @mo_bao）才会触发 relay；',
-    '- 连续空闲仍无新发言则强制最终总结，正文写明提前结束原因，**不要 @ 任何人**；',
-    '- 上一条没有可识别的 @ 时，按建议补上 @agentId，不要就此结束。',
-    '',
-    '## 当轮总结',
-    meetingSummaryGuidance(
-      MEETING_MODERATOR_SUMMARY_SOFT_CHARS,
-      MEETING_MODERATOR_SUMMARY_HARD_CHARS,
-      { final: false },
-    ),
-    '',
-    '## 最终总结',
-    meetingSummaryGuidance(
-      MEETING_MODERATOR_FINAL_SOFT_CHARS,
-      MEETING_MODERATOR_FINAL_HARD_CHARS,
-      { final: true },
-    ),
-    '',
-    '## 议事发言要求',
-    ...readingRules,
-    '你正在一场 **会议群聊** 中发言。硬约束：',
-    '- 只回答本次议题要决定的那一件事。判断理由可以带上，但不要展开议题没要求的工序（写稿、剪辑、配音、发布、排期）；',
-    meetingSpeechGuidance(MEETING_PARTICIPANT_SOFT_CHARS, MEETING_PARTICIPANT_HARD_CHARS),
-    '- 回复出现在 **会议群聊界面**，不要尝试 sessions_send 或私聊其他 Agent；',
-    '- **不要**在发言末尾 @ 下一位 Agent——由主持 Agent 统一派发；',
-    '- 只发表一次性完整意见，不要代笔其他 Agent；',
-    '- 不要输出 JSON，用自然语言直接发言。',
-    '- 若开头「不可与往日主题重复」为 true：不得再选往期主题里已经定过的主题；换标题、换角度、换说法仍算同一主题。拿不准时当成不重复。',
-    '',
-    '## 往期主题',
-    moderatorNoRepeatRules(),
-    ...(ruleBlock.length ? ['', buildReadingReportBlock(readingReport)] : []),
-  ].join('\n');
-}
-
-function moderatorNoRepeatRules() {
-  return [
-    '- **往期主题**：议事 Agent 的选择若与「往期主题」原文是同一件事（换标题、换角度、换说法仍算），当场驳回，不要写入共识、下轮焦点或最终结论；',
-    '- 驳回必须单独成行，同一行里写 `@agentId` 和「往期主题重复」，要求该 agent 重选；同一人同一轮只驳回一次；',
-    '- 重选后仍是往期主题：该提议作废，不写入共识，改 @ 下一位；',
-    '- 拿不准是否同一主题时，当成不重复，会议继续。',
-  ].join('\n');
 }
 
 /** 主持已宣布收尾、不再派发的短回复（idle nudge 后常见） */
@@ -572,112 +401,6 @@ function extractMeetingFinalSummaryText(record) {
   return '';
 }
 
-function buildReadingReportBlock(readingReport) {
-  const path = String(readingReport || '').trim();
-  if (!path) return '';
-  return [
-    '## 阅读报告',
-    path,
-    '该路径在 OpenClaw 网关所在机器上，不是开会的人自己电脑上的路径。',
-    '首次发言前读一次全文。之后不要重复读取，除非上下文里已经找不到报告内容。',
-  ].join('\n');
-}
-
-function buildModeratorBriefingMessage({
-  topic,
-  draft,
-  savedDraft = '',
-  goal,
-  readingReport = '',
-  moderator,
-  participants,
-  roundCount = 2,
-  noRepeatPastTopics = false,
-  priorTopicSummaries = [],
-  requirements = null,
-}) {
-  const rounds = normalizeRoundCount(roundCount);
-  const roster = participants.map((p) => {
-    const id = p.agentId;
-    const label = p.label || id;
-    return `- ${label} → 派发时写 **@${id}**（不要写 @${label}）`;
-  }).join('\n');
-  const fileRules = requirements
-    ? [
-      meetingRequirementText(requirements, '主持启动任务书'),
-      '',
-      meetingRequirementText(requirements, '篇幅与收尾'),
-      noRepeatPastTopics ? meetingRequirementText(requirements, '往期主题') : '',
-    ].filter(Boolean).join('\n\n')
-    : '';
-
-  return [
-    '【QiziShell 会议模式 · 启动任务书】',
-    '',
-    '硬约束（先看这里）：',
-    '- 立刻用文字回复。不要调用 exec、read、sessions_list、sessions_history，也不要排查会议程序、插件或数据库。',
-    '- 议题、底稿、名单和规则都已经写在这条消息里。不要再去打开别的文件。',
-    '- 只有这条消息写明了必须阅读的文件路径时，才可以读取那一个文件，读完马上开场。没写路径时，一个工具都不要用。',
-    '',
-    fileRules || [
-      '你现在是本次会议 **主持 Agent**。硬约束：',
-      '- 你只负责主持：派发（@ 指定议事 Agent 发言）、轮次总结、最终收尾。不要派活；若会前选了接收人，只转给这个系统指定的 agent 去执行；',
-      '- **不要**发表你自己的议事观点，也不要替其他 Agent 代笔；',
-      `- **篇幅**：派发/开场建议 ${MEETING_MODERATOR_SOFT_CHARS} 字内；**当轮总结**（仅结论）建议 ${MEETING_MODERATOR_SUMMARY_SOFT_CHARS} 字内；**最终总结**建议 ${MEETING_MODERATOR_FINAL_SOFT_CHARS} 字内；议事建议 ${MEETING_PARTICIPANT_SOFT_CHARS} 字内；`,
-      '- **总结铁律**：当轮/最终总结**只写结论**（共识、分歧），**禁止**派活、复述研讨过程、逐人回顾、发散新问题；格式见系统后续提示中的 **共识/分歧/下轮焦点** 或 **结论/分歧** 块；',
-      '- 议事 Agent 之间 **互不可见** 彼此原文，只能看到你整理后的**结论型**轮次总结；',
-      `- **${rounds} 轮制**：每轮 @ 各议事 Agent 各发言一次 → 当轮总结；${rounds} 轮结束后作最终总结，${meetingAdjournInstruction()}；收尾 **勿 @ 任何人**。`,
-      '- **派发语法（硬约束）**：只认 @agentId，例如 @mo_bao；**@墨宝 等中文名不会被 relay**；一次只 @ 一人；',
-      '- **纠正派发错误时**：正文里**不要**写 @agentId（用纯文字 nai_pang 即可），否则 QiziShell 仍会 relay；',
-      '- **禁止**调用 sessions_send / sessions_spawn，**禁止**向任何 Agent 的 main 私聊发消息；只需在发言里 @，QiziShell 会 relay；',
-      '- **派发范围（硬约束）**：每次 @ 只问本次议题要拍板的那一件事（例如选题会只问选哪一条、为什么、备选是什么）。不要按 IDENTITY.md 的岗位出题，不要问写稿、剪辑、配音、收料时长、出片时间、发布验收。',
-      '- **禁止派活**：最终总结只写决定了什么。不要安排写稿、剪辑、配音、发布、排期。若会前选了接收人，只转给这个系统指定的 agent 去执行。',
-    ].join('\n'),
-    '',
-    '---',
-    '## 会议参数',
-    `- 不可与往日主题重复：${noRepeatPastTopics ? 'true' : 'false'}`,
-    '',
-    `## 议题\n${topic.trim()}`,
-    '',
-    draftAttachmentBlocks(draft, savedDraft),
-    goal ? `\n## 期望结论方向\n${goal.trim()}\n（这是结论要落到的方向，写进「结论」即可。不要据此给任何人派活。）` : '',
-    savedReadingReportSection(requirements),
-    noRepeatPastTopics ? `\n${buildPriorTopicsSection(priorTopicSummaries)}` : '',
-    !fileRules && noRepeatPastTopics && listPriorTopicEntries(priorTopicSummaries).length
-      ? `\n${moderatorNoRepeatRules()}`
-      : '',
-    '',
-    '## 议事 Agent 名单（已确认参与）',
-    roster,
-    '',
-    `## 你的身份`,
-    `主持：${moderator.label || moderator.agentId} (\`${moderator.agentId}\`) — 仅主持，不参与议事。`,
-    '',
-    '---',
-    '现在就用文字回复，不要先调用工具。',
-    '请阅读以上任务书后：',
-    '1. 用简短开场向「老大」宣布议题与参与名单；',
-    '2. 立即开始 **第 1 轮**：按名单顺序 @ 第一位议事 Agent 的 agentId（如 @mo_bao），要求其只基于底稿回答本次议题要决定的那一件事，一次说完；',
-    `3. 按议程推进，直到 ${rounds} 轮结束或达成结论。`,
-    '',
-    '（本消息由 QiziShell 代老大发送；老大当前仅观察，不插话。）',
-  ].filter(Boolean).join('\n');
-}
-
-function buildModeratorSpeakNowMessage(participants) {
-  const first = Array.isArray(participants) ? participants[0] : null;
-  const mention = first?.agentId ? `@${first.agentId}` : '第一位议事 Agent 的 agentId';
-  return [
-    '停。不要再调用任何工具，不要 exec，不要读文件，不要排查系统。',
-    '上一条任务书里的议题、底稿、名单和规则已经足够。',
-    '现在只用一段文字回复：',
-    '1. 向老大简短宣布议题和参与名单；',
-    `2. 立刻 ${mention}，请对方只回答本次议题要决定的那一件事。`,
-    '不要输出工具调用。',
-  ].join('\n');
-}
-
 module.exports = {
   MEETING_A2A_NAMESPACE,
   MEETING_ID_PREFIX,
@@ -696,16 +419,12 @@ module.exports = {
   meetingSpeechGuidance,
   meetingSummaryGuidance,
   capMeetingSpeech,
-  computeMaxRelayTurns,
   buildMeetingSessionKey,
   isMeetingA2ASessionKey,
-  buildParticipantGroupPrompt,
   MEETING_ADJOURN_KEYWORD,
   hasMeetingAdjournedMarker,
   meetingAdjournInstruction,
   isModeratorPostCloseStub,
-  buildModeratorBriefingMessage,
-  buildModeratorSpeakNowMessage,
   buildModeratorOpeningPrompt,
   buildModeratorSummaryPrompt,
   buildParticipantFirstPrompt,
@@ -714,7 +433,6 @@ module.exports = {
   buildPriorTopicLinesForParticipant,
   parseRepeatAgentIds,
   stripMeetingAdjournedLine,
-  buildMeetingRequirementSections,
   buildPriorTopicsSection,
   extractMeetingFinalSummaryText,
 };

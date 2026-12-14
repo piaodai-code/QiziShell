@@ -381,6 +381,21 @@
     if (presetStore.hasPreset(payload.topic)) {
       const ok = confirm(`已存在议题「${payload.topic}」，是否覆盖保存？`);
       if (!ok) return;
+      const existing = presetStore.getPreset(payload.topic);
+      if (!existing?.id || !window.qizi?.getMeetingPreset) {
+        alert('读取已保存的会议失败，没有覆盖');
+        return;
+      }
+      const loaded = await window.qizi.getMeetingPreset(existing.id);
+      if (!loaded?.ok || !loaded.preset) {
+        alert(loaded?.error || '读取已保存的会议失败，没有覆盖');
+        return;
+      }
+      payload.customRequirements = String(loaded.preset.customRequirements || '').trim();
+      savedCustomRequirements = payload.customRequirements;
+    } else {
+      payload.customRequirements = '';
+      savedCustomRequirements = '';
     }
     const result = await presetStore.savePreset(payload);
     if (!result.ok) {

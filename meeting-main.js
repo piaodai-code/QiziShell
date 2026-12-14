@@ -16,6 +16,7 @@ const {
   meetingPresetId,
   buildMeetingPresetMarkdown,
   presetFromMarkdown,
+  customRequirementsForSave,
   unsavedMeetingParameters,
 } = require('./meeting-preset-doc');
 const { normalizeRoundCount, resolveAgentLabel } = require('./meeting-common');
@@ -626,6 +627,14 @@ function createMeetingFeature({
     if (!report.ok) return report;
     preset.readingReport = report.path;
     const id = meetingPresetId(preset.topic);
+    if (!Object.prototype.hasOwnProperty.call(raw || {}, 'customRequirements')) {
+      const existing = await getMeetingPreset(id);
+      if (existing?.ok) {
+        preset.customRequirements = customRequirementsForSave(raw, existing.preset);
+      } else if (!/not found|no such|enoent|missing|不存在|未找到/i.test(String(existing?.error || ''))) {
+        return { ok: false, error: existing?.error || '读取已保存的会议失败，没有覆盖' };
+      }
+    }
     const markdown = buildMeetingPresetMarkdown({ ...preset, id });
     try {
       const client = await withMeetingPresetClient();

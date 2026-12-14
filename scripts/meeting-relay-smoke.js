@@ -15,11 +15,9 @@ const {
 const {
   hasMeetingAdjournedMarker,
   extractMeetingFinalSummaryText,
-  computeMaxRelayTurns,
-  buildMeetingRequirementSections,
-  buildModeratorBriefingMessage,
-  buildModeratorSpeakNowMessage,
-  buildParticipantGroupPrompt,
+  buildModeratorOpeningPrompt,
+  buildParticipantFirstPrompt,
+  buildParticipantFollowPrompt,
   parseRepeatAgentIds,
 } = require('../meeting-protocol');
 const {
@@ -27,6 +25,7 @@ const {
   buildMeetingPresetMarkdown,
   presetFromMarkdown,
   unsavedMeetingParameters,
+  customRequirementsForSave,
 } = require('../meeting-preset-doc');
 
 const MOD = 'qi_zi';
@@ -41,16 +40,6 @@ function mod(text) {
 
 function participant(agentId, text) {
   return { who: 'them', speakerAgentId: agentId, text };
-}
-
-function sectionsFromGenerated(body) {
-  const sections = {};
-  for (const chunk of String(body || '').split(/\n(?=## )/)) {
-    const match = /^## ([^\n]+)\n?([\s\S]*)$/.exec(chunk.trim());
-    if (!match) continue;
-    sections[match[1].trim()] = match[2].trim();
-  }
-  return sections;
 }
 
 function runCase(name, fn) {
@@ -76,72 +65,48 @@ runCase('最终总结原文取收尾，不取第一轮共识', () => {
   if (text.includes('银轨')) throw new Error(`picked round summary: ${text}`);
 });
 
-runCase('会议要求：当轮总结与最终总结各写一遍', () => {
-  const body = buildMeetingRequirementSections();
-  const ban = (body.match(/逐人复述谁说了什么/g) || []).length;
-  if (ban !== 2) throw new Error(`禁止行出现 ${ban} 次，应为 2`);
-  const roundHeading = (body.match(/\*\*当轮总结 = 只写结论/g) || []).length;
-  const finalHeading = (body.match(/\*\*最终总结 = 只写结论/g) || []).length;
-  if (roundHeading !== 1 || finalHeading !== 1) {
-    throw new Error(`总结块重复：当轮 ${roundHeading}，最终 ${finalHeading}`);
-  }
-  if (body.includes('先读报告')) throw new Error('未填阅读报告时不应要求先读');
-});
-
-runCase('阅读报告写进主持与议事要求', () => {
-  const path = '/srv/reports/weekly.md';
-  const body = buildMeetingRequirementSections(path);
-  for (const title of ['主持启动任务书', '主持过程中的要求', '议事发言要求']) {
-    const chunk = (body.split(`## ${title}\n`)[1] || '').split('\n## ')[0];
-    if (!chunk.includes('首次发言前读一次全文')) throw new Error(`${title} 缺少强制阅读`);
-    if (!chunk.includes(path)) throw new Error(`${title} 缺少路径`);
-    if (!chunk.includes('不要重复读取')) throw new Error(`${title} 缺少不要重复读取`);
-  }
-  if (!body.includes('## 阅读报告')) throw new Error('缺少阅读报告章节');
-  const count = (sectionsFromGenerated(body)['主持启动任务书'].match(/首次发言前读一次全文/g) || []).length;
-  if (count !== 1) throw new Error(`强制阅读被写了 ${count} 次`);
-});
-
-runCase('开会时不把文件里没有的阅读报告临时补上', () => {
-  const sections = sectionsFromGenerated(buildMeetingRequirementSections());
-  const path = '/srv/reports/old.md';
-  const message = buildModeratorBriefingMessage({
-    topic: 't',
-    draft: '底稿',
-    goal: '',
-    readingReport: path,
+runCase('开场只带本次底稿，自定义要求附在末尾', () => {
+  const message = buildModeratorOpeningPrompt({
+    topic: '选题',
+    draft: '今天的新素材',
     moderator: { agentId: 'qi_zi', label: '启孜' },
     participants: [{ agentId: 'mo_bao', label: '墨宝' }],
-    requirements: sections,
+    customRequirements: '收尾时先写结论',
   });
-  if (message.includes('先读报告') || message.includes(path)) {
-    throw new Error('未写入文件的阅读报告被临时拼进了任务书');
+  if (!message.includes('今天的新素材')) throw new Error('本次底稿没有附上');
+  if (message.includes('已保存的讨论底稿')) throw new Error('又附了已保存底稿');
+  if (!message.includes('## 自定义要求') || !message.includes('收尾时先写结论')) {
+    throw new Error('自定义要求没有附在开场');
   }
-  const saved = sectionsFromGenerated(buildMeetingRequirementSections(path));
-  const fromFile = buildModeratorBriefingMessage({
-    topic: 't',
-    draft: '底稿',
-    readingReport: '',
-    moderator: { agentId: 'qi_zi', label: '启孜' },
-    participants: [{ agentId: 'mo_bao', label: '墨宝' }],
-    requirements: saved,
-  });
-  if (!fromFile.includes('首次发言前读一次全文') || !fromFile.includes(path)) {
-    throw new Error('已保存的强制阅读没有随任务书原文发出');
-  }
-  const participant = buildParticipantGroupPrompt({
-    topic: 't',
-    draft: '底稿',
+  if (message.includes('先读报告')) throw new Error('没填阅读报告时不应要求先读');
+  const withReport = buildParticipantFirstPrompt({
+    topic: '选题',
+    draft: '今天的新素材',
     agentId: 'mo_bao',
     agentLabel: '墨宝',
-    instruction: '请发言',
-    transcript: '',
-    groupSessionKey: 'agent:mo_bao:a2a:qizi-x',
-    readingReport: '',
-    requirements: saved,
+    readingReport: '/srv/reports/weekly.md',
   });
-  if (!participant.includes('首次发言前读一次全文') || !participant.includes(path)) {
-    throw new Error('已保存的强制阅读没有随议事要求原文发出');
+  if (!withReport.includes('/srv/reports/weekly.md') || !withReport.includes('首次发言前读一次全文')) {
+    throw new Error('第 1 轮没有要求读一次报告');
+  }
+  if (!withReport.includes('不要重复读取')) throw new Error('第 1 轮没有写不要重复读取');
+  const follow = buildParticipantFollowPrompt({ round: 2, summaryText: '主持总结独有句子' });
+  if (/讨论底稿|今天的新素材|阅读报告|往期主题/.test(follow)) {
+    throw new Error('第 2 轮又带了底稿或报告');
+  }
+  if (!follow.includes('主持总结独有句子')) throw new Error('第 2 轮没有总结');
+});
+
+runCase('没传自定义要求时保留已有正文', () => {
+  const existing = { customRequirements: '收尾时先写结论' };
+  if (customRequirementsForSave({}, existing) !== '收尾时先写结论') {
+    throw new Error('没传时被清空');
+  }
+  if (customRequirementsForSave({ customRequirements: '' }, existing) !== '') {
+    throw new Error('显式清空没有生效');
+  }
+  if (customRequirementsForSave({ customRequirements: '新要求' }, existing) !== '新要求') {
+    throw new Error('显式新要求没有写入');
   }
 });
 
@@ -211,49 +176,6 @@ runCase('会议参数完整写入 OpenClaw 文件并可读回', () => {
   }
 });
 
-runCase('开始会议临时附上本次底稿和已保存底稿', () => {
-  const message = buildModeratorBriefingMessage({
-    topic: 't',
-    draft: '今天的新素材',
-    savedDraft: '上次保存的底稿',
-    moderator: { agentId: 'qi_zi', label: '启孜' },
-    participants: [{ agentId: 'mo_bao', label: '墨宝' }],
-    requirements: sectionsFromGenerated(buildMeetingRequirementSections()),
-  });
-  if (!message.includes('## 本次讨论底稿') || !message.includes('今天的新素材')) {
-    throw new Error('本次底稿没有附上');
-  }
-  if (!message.includes('## 已保存的讨论底稿') || !message.includes('上次保存的底稿')) {
-    throw new Error('已保存的底稿没有附上');
-  }
-  const same = buildModeratorBriefingMessage({
-    topic: 't',
-    draft: '同一份',
-    savedDraft: '同一份',
-    moderator: { agentId: 'qi_zi', label: '启孜' },
-    participants: [{ agentId: 'mo_bao', label: '墨宝' }],
-    requirements: sectionsFromGenerated(buildMeetingRequirementSections()),
-  });
-  if (same.includes('## 已保存的讨论底稿')) throw new Error('相同底稿被附了两遍');
-});
-
-runCase('任务书要求主持立刻开口，不要先查系统', () => {
-  const message = buildModeratorBriefingMessage({
-    topic: 't',
-    draft: '底稿',
-    moderator: { agentId: 'qi_zi', label: '启孜' },
-    participants: [{ agentId: 'mo_bao', label: '墨宝' }],
-    requirements: sectionsFromGenerated(buildMeetingRequirementSections()),
-  });
-  if (!message.includes('不要调用 exec')) throw new Error('任务书没有禁止工具');
-  if (!message.includes('不要先调用工具')) throw new Error('任务书结尾没有要求立刻开口');
-  if (message.includes('先读报告')) throw new Error('没填阅读报告时不应出现先读报告');
-  const nudge = buildModeratorSpeakNowMessage([{ agentId: 'mo_bao', label: '墨宝' }]);
-  if (!nudge.includes('@mo_bao') || !nudge.includes('不要再调用任何工具')) {
-    throw new Error('口头提醒没有指向第一位议事');
-  }
-});
-
 runCase('只有和已保存文件不一致时才算临时会议', () => {
   const preset = {
     goal: '改口径',
@@ -312,14 +234,6 @@ runCase('散会口令：反引号、加粗、句号、前文解释都能识别',
   if (hasMeetingAdjournedMarker('meeting adjourned\n后面还有一句')) {
     throw new Error('口令不在末行时不应识别');
   }
-});
-
-runCase('relay 上限按轮次和人数，不再保底 120', () => {
-  const max = computeMaxRelayTurns({
-    roundCount: 2,
-    participantAgentIds: ['a', 'b', 'c', 'd'],
-  });
-  if (max !== 34) throw new Error(`期望 34，实际 ${max}`);
 });
 
 runCase('prompt 不重复任务书', () => {

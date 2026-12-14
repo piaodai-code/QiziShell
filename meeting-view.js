@@ -33,6 +33,8 @@
   let viewingLive = false;
   /** @type {Array<object>} */
   let meetingMessages = [];
+  /** 进行中的会议正文。翻历史时不拿它去改当前画面。 */
+  let liveMessages = [];
   /** @type {object|null} */
   let meetingConfig = null;
   /** @type {Map<string, object>} */
@@ -173,6 +175,7 @@
     closeHistoryMenu();
     if (key === LIVE_RECORD_KEY && running) {
       viewingLive = true;
+      meetingMessages = liveMessages.map((m) => ({ ...m }));
       applyMeetingChrome();
       render({ scrollToBottom: true });
       return;
@@ -439,6 +442,9 @@
   function applyTranscript(messages, options = {}) {
     if (!Array.isArray(messages)) return;
     meetingMessages = messages.map((m) => ({ ...m }));
+    if (running && viewingLive) {
+      liveMessages = meetingMessages.map((m) => ({ ...m }));
+    }
     if (hubVisible) render(options);
   }
 
@@ -522,7 +528,7 @@
     if (!key || key === LIVE_RECORD_KEY) {
       if (running) {
         viewingLive = true;
-        applyTranscript(meetingMessages, renderOpts);
+        applyTranscript(liveMessages, renderOpts);
         setStatus(meetingStatus || '会议进行中…');
         updateComposerChrome();
         render(renderOpts);
@@ -672,6 +678,7 @@
       meetingStatus = '';
       selectedRecordKey = '';
       meetingMessages = [];
+      liveMessages = [];
       meetingConfig = null;
       agentCatalog = new Map();
       if (newMeetingBtn) newMeetingBtn.disabled = false;
@@ -708,6 +715,7 @@
     liveMeetingId = null;
     meetingConfig = config || {};
     meetingMessages = [];
+    liveMessages = [];
     meetingStatus = '';
     selectedRecordKey = LIVE_RECORD_KEY;
     buildCatalog(meetingConfig);
@@ -729,6 +737,7 @@
     liveMeetingId = null;
     meetingConfig = null;
     meetingMessages = [];
+    liveMessages = [];
     meetingStatus = '';
     selectedRecordKey = '';
     agentCatalog = new Map();
@@ -749,6 +758,7 @@
     meetingStatus = '';
     selectedRecordKey = '';
     meetingMessages = [];
+    liveMessages = [];
     if (window.qizi?.exitMeeting) {
       try { await window.qizi.exitMeeting(); } catch { /* ignore */ }
     }
@@ -847,26 +857,32 @@
       setStatus('主持在调用工具，已要求它直接开口…');
     }
     if (event.type === 'transcript_patch') {
+      if (!viewingLive) return;
       const index = Number(event.payload?.index);
       const text = String(event.payload?.text || '');
       const streaming = event.payload?.streaming !== false;
       if (!Number.isInteger(index) || index < 0) return;
       if (!meetingMessages[index]) return;
       meetingMessages[index] = { ...meetingMessages[index], text, streaming };
+      if (liveMessages[index]) {
+        liveMessages[index] = { ...liveMessages[index], text, streaming };
+      }
       const row = messagesEl?.children?.[index];
       const bubble = row?.querySelector?.('.msg-bubble');
       if (!bubble) return;
+      const prevScrollTop = messagesEl.scrollTop;
       bubble.innerHTML = renderBubbleHtml(text, streaming);
       const meta = row.querySelector('.msg-meta');
       if (meta) meta.textContent = renderMetaHtml(meetingMessages[index]);
       if (!streaming) window.QiziCodeBlocks?.decorate(row);
+      settleMeetingScroll({}, prevScrollTop);
       return;
     }
     if (event.type === 'transcript') {
-      applyTranscript(event.payload?.messages);
       viewingLive = true;
       selectedRecordKey = LIVE_RECORD_KEY;
       setSelectedHistoryKey(LIVE_RECORD_KEY);
+      applyTranscript(event.payload?.messages);
       updateComposerChrome();
       const streaming = meetingMessages.some((m) => m.streaming);
       setStatus(streaming ? '发言中…' : '会议进行中 · 群聊');
