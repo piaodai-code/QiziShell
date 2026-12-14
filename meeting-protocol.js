@@ -1,8 +1,7 @@
+const { normalizeRoundCount, formatDateYmd } = require('./meeting-common');
 /** 会议隔离 session：agent:<agentId>:a2a:qizi-<meetingId>（不进 main 私聊） */
 const MEETING_A2A_NAMESPACE = 'a2a';
 const MEETING_ID_PREFIX = 'qizi-';
-const MAX_DELIBERANT_CONTENT_CHARS = 500;
-const MAX_JSON_RETRIES = 2;
 const MEETING_PARTICIPANT_SOFT_CHARS = 450;
 const MEETING_PARTICIPANT_HARD_CHARS = 2400;
 const MEETING_MODERATOR_SOFT_CHARS = 550;
@@ -11,9 +10,6 @@ const MEETING_MODERATOR_SUMMARY_SOFT_CHARS = 500;
 const MEETING_MODERATOR_SUMMARY_HARD_CHARS = 3000;
 const MEETING_MODERATOR_FINAL_SOFT_CHARS = 700;
 const MEETING_MODERATOR_FINAL_HARD_CHARS = 3000;
-/** @deprecated 硬上限别名，供旧引用 */
-const MEETING_MODERATOR_MAX_CHARS = MEETING_MODERATOR_HARD_CHARS;
-const MEETING_PARTICIPANT_MAX_CHARS = MEETING_PARTICIPANT_HARD_CHARS;
 /** 0 = 拼进 prompt 时不截断单条/总量，也不限条数 */
 const MEETING_TRANSCRIPT_MSG_CHARS = 0;
 const MEETING_TRANSCRIPT_TOTAL_CHARS = 0;
@@ -47,12 +43,6 @@ function hasMeetingAdjournedMarker(text) {
 
 function meetingAdjournInstruction() {
   return `末行单独写：${MEETING_ADJOURN_KEYWORD}`;
-}
-
-function normalizeRoundCount(value) {
-  const n = Number(value);
-  if (n === 1 || n === 2 || n === 3) return n;
-  return 2;
 }
 
 function roundCountLabel(roundCount) {
@@ -141,11 +131,6 @@ function capMeetingSpeech(text, hardMax) {
   return `${t.slice(0, limit).trim()}\n\n（篇幅超限，已截断）`;
 }
 
-/** @deprecated 使用 capMeetingSpeech */
-function truncateMeetingSpeech(text, maxChars) {
-  return capMeetingSpeech(text, maxChars);
-}
-
 function computeMaxRelayTurns(config) {
   const rounds = normalizeRoundCount(config?.roundCount);
   const participants = Array.isArray(config?.participantAgentIds)
@@ -153,29 +138,6 @@ function computeMaxRelayTurns(config) {
     : 1;
   return rounds * Math.max(participants, 1) * 3 + 10;
 }
-
-function resolveRosterLabel(roster, agentId) {
-  if (!agentId) return 'Agent';
-  const entry = (roster || []).find((r) => r.agentId === agentId);
-  return entry?.label || agentId;
-}
-
-const MEETING_STATES = {
-  IDLE: 'IDLE',
-  INIT: 'INIT',
-  ROUND_1_DISPATCH: 'ROUND_1_DISPATCH',
-  ROUND_1_SUMMARY: 'ROUND_1_SUMMARY',
-  ROUND_1_FEEDBACK: 'ROUND_1_FEEDBACK',
-  ROUND_2_DISPATCH: 'ROUND_2_DISPATCH',
-  ROUND_2_SUMMARY: 'ROUND_2_SUMMARY',
-  ROUND_2_FEEDBACK: 'ROUND_2_FEEDBACK',
-  ROUND_3_DISPATCH: 'ROUND_3_DISPATCH',
-  ROUND_3_SUMMARY: 'ROUND_3_SUMMARY',
-  DISPATCH_EXEC: 'DISPATCH_EXEC',
-  DONE: 'DONE',
-  TIMEOUT: 'TIMEOUT',
-  ERROR: 'ERROR',
-};
 
 function buildMeetingSessionKey(agentId, meetingId) {
   const id = String(meetingId || '').trim();
@@ -187,11 +149,6 @@ function buildMeetingSessionKey(agentId, meetingId) {
 function isMeetingA2ASessionKey(sessionKey) {
   return typeof sessionKey === 'string'
     && sessionKey.includes(`:${MEETING_A2A_NAMESPACE}:${MEETING_ID_PREFIX}`);
-}
-
-/** @deprecated use isMeetingA2ASessionKey */
-function isMeetingGroupSessionKey(sessionKey) {
-  return isMeetingA2ASessionKey(sessionKey);
 }
 
 function meetingRequirementText(requirements, title) {
@@ -366,34 +323,6 @@ function moderatorNoRepeatRules() {
   ].join('\n');
 }
 
-function isMeetingCompleteText(text) {
-  return isMeetingClosingMessage(text);
-}
-
-/** 任务书/开场里复述的「写会议结束」等说明，不是实际收尾 */
-function stripMeetingEndInstructions(text) {
-  return String(text || '')
-    .replace(/写[「『"'""]?会议结束[」』"'""]?/gi, '')
-    .replace(/作最终总结并写[「『"'""]?会议结束[」』"'""]?/gi, '')
-    .replace(/全部结束后[^。\n]{0,48}会议结束/gi, '')
-    .replace(/结束后写[「『"'""]?会议结束[」』"'""]?/gi, '')
-    .replace(/届时[^。\n]{0,24}会议结束/gi, '');
-}
-
-/** 明确的收尾标记（非规则复述） */
-function hasExplicitMeetingEndMarker(text) {
-  const t = String(text || '').trim();
-  if (!t) return false;
-  if (/\*\*会议结束\*\*\s*$/.test(t)) return true;
-  if (/^\s*\*\*会议结束\*\*\s*$/m.test(t)) return true;
-  if (/^会议结束[。.!！…]*\s*$/m.test(t)) return true;
-  if (/会议已(正式)?结束[。.!！…\s]*$/i.test(t)) return true;
-  const stripped = stripMeetingEndInstructions(t).trim();
-  if (stripped && /会议结束[。.!！…]*\s*$/.test(stripped)) return true;
-  if (stripped && /会议已(正式)?结束[。.!！…\s]*$/i.test(stripped)) return true;
-  return false;
-}
-
 /** 主持已宣布收尾、不再派发的短回复（idle nudge 后常见） */
 function isModeratorPostCloseStub(text) {
   const t = String(text || '').trim();
@@ -407,99 +336,12 @@ function isModeratorPostCloseStub(text) {
   return false;
 }
 
-/** 系统只认 MEETING_ADJOURN_KEYWORD 停止 relay */
-function isMeetingClosingMessage(text) {
-  return hasMeetingAdjournedMarker(text);
-}
-
-function isStrongMeetingClosingMessage(text) {
-  return hasMeetingAdjournedMarker(text);
-}
-
-/** 主持收尾：派活/总结里的 @ 仅是指派说明，不触发议事 relay */
-
-function extractJsonFromText(raw) {
-  const text = String(raw || '').trim();
-  if (!text) return null;
-  const direct = tryParseJson(text);
-  if (direct) return direct;
-  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenced) {
-    const parsed = tryParseJson(fenced[1].trim());
-    if (parsed) return parsed;
-  }
-  const brace = text.match(/\{[\s\S]*\}/);
-  if (brace) {
-    return tryParseJson(brace[0]);
-  }
-  return null;
-}
-
-function tryParseJson(text) {
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
-function validateDeliberantOutput(parsed, expectedRole) {
-  if (!parsed || typeof parsed !== 'object') {
-    return { ok: false, error: '回复必须是 JSON 对象' };
-  }
-  if (typeof parsed.role !== 'string' || !parsed.role.trim()) {
-    return { ok: false, error: '缺少 role 字段' };
-  }
-  if (expectedRole && parsed.role.trim() !== expectedRole) {
-    return { ok: false, error: `role 必须为 ${expectedRole}` };
-  }
-  if (typeof parsed.perspective_check !== 'string' || !parsed.perspective_check.trim()) {
-    return { ok: false, error: 'perspective_check 不能为空' };
-  }
-  if (typeof parsed.content !== 'string' || !parsed.content.trim()) {
-    return { ok: false, error: 'content 不能为空' };
-  }
-  if (parsed.content.trim().length > MAX_DELIBERANT_CONTENT_CHARS) {
-    return { ok: false, error: `content 超过 ${MAX_DELIBERANT_CONTENT_CHARS} 字` };
-  }
-  if (!Array.isArray(parsed.out_of_scope_intent) || parsed.out_of_scope_intent.length === 0) {
-    return { ok: false, error: 'out_of_scope_intent 必须为非空数组' };
-  }
-  return { ok: true, data: parsed };
-}
-
-function validateModeratorSummary(parsed, { round, finalRound = false } = {}) {
-  if (!parsed || typeof parsed !== 'object') {
-    return { ok: false, error: '主持总结必须是 JSON 对象' };
-  }
-  if (parsed.type !== 'round_summary') {
-    return { ok: false, error: 'type 必须为 round_summary' };
-  }
-  if (Number(parsed.round) !== Number(round)) {
-    return { ok: false, error: `round 必须为 ${round}` };
-  }
-  if (typeof parsed.summary !== 'string' || !parsed.summary.trim()) {
-    return { ok: false, error: 'summary 不能为空' };
-  }
-  if (finalRound && (!parsed.assignee || typeof parsed.assignee !== 'string' || !parsed.assignee.trim())) {
-    return { ok: false, error: '最终总结必须包含 assignee' };
-  }
-  return { ok: true, data: parsed };
-}
-
 const PRIOR_TOPIC_SUMMARY_CHARS = 800;
 const PRIOR_TOPIC_PARTICIPANT_LINE_CHARS = 120;
 const PRIOR_TOPIC_MAX_ENTRIES = 8;
 
 function formatPriorTopicDate(iso) {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return String(iso || '').slice(0, 10);
-  const parts = require('./message-time').localParts(date.getTime());
-  if (!parts) return '';
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${parts.year}-${pad(parts.month)}-${pad(parts.day)}`;
+  return formatDateYmd(iso);
 }
 
 function clipPriorSummary(text) {
@@ -587,6 +429,7 @@ function buildModeratorOpeningPrompt({
   participants,
   noRepeatPastTopics = false,
   priorTopicSummaries = [],
+  customRequirements = '',
 }) {
   const rounds = normalizeRoundCount(roundCount);
   const roster = (participants || []).map((entry) => (
@@ -615,6 +458,9 @@ function buildModeratorOpeningPrompt({
   if (noRepeatPastTopics) {
     lines.push('', buildPriorTopicsSection(priorTopicSummaries));
     lines.push('与往期主题相同的选择不要写进总结。');
+  }
+  if (String(customRequirements || '').trim()) {
+    lines.push('', '## 自定义要求', String(customRequirements).trim());
   }
   lines.push('', '现在用一段开场宣布议题和名单。不要派发，不要 @。');
   return lines.join('\n');
@@ -751,7 +597,6 @@ function buildModeratorBriefingMessage({
   requirements = null,
 }) {
   const rounds = normalizeRoundCount(roundCount);
-  const roundWord = roundCountLabel(rounds);
   const roster = participants.map((p) => {
     const id = p.agentId;
     const label = p.label || id;
@@ -833,149 +678,9 @@ function buildModeratorSpeakNowMessage(participants) {
   ].join('\n');
 }
 
-function buildModeratorInitPrompt({ topic, goal, deliberants, moderatorLabel }) {
-  const roster = deliberants.map((d) => `- ${d.agentLabel || d.agentId}（身份: ${d.roleLabel || d.role}）`).join('\n');
-  return [
-    '【QiziShell 会议模式 · 主持任务】',
-    '你是本次会议主持。硬约束：不发表个人意见；只做派发、总结、收尾。',
-    '',
-    `议题：${topic}`,
-    goal ? `期望结论方向：${goal}` : '',
-    '',
-    '参与议事 Agent：',
-    roster,
-    '',
-    '请用 JSON 回复（不要 markdown 包裹以外的多余文字）：',
-    '{',
-    '  "type": "meeting_open",',
-    '  "topic": "...重复议题...",',
-    '  "roster": ["agentId:roleLabel", ...],',
-    '  "opening": "向老大宣布议题与身份分配（简短）"',
-    '}',
-  ].filter(Boolean).join('\n');
-}
-
-function buildModeratorDispatchPrompt({
-  round,
-  phase,
-  topic,
-  target,
-  deliberants,
-  summaries = {},
-}) {
-  const roster = deliberants.map((d) => `${d.agentLabel || d.agentId}(${d.roleLabel || d.role})`).join('、');
-  return [
-    '【QiziShell 会议模式 · 主持派发】',
-    `第 ${round} 轮 · ${phase === 'feedback' ? '反馈再论' : '首轮论述'}阶段`,
-    `议题：${topic}`,
-    `议事成员：${roster}`,
-    '',
-    `请指定 ${target.agentLabel || target.agentId}（身份: ${target.roleLabel || target.role}）发言。`,
-    '输出 JSON：',
-    '{',
-    '  "type": "dispatch",',
-    `  "round": ${round},`,
-    `  "phase": "${phase}",`,
-    `  "target_agent_id": "${target.agentId}",`,
-    `  "target_role": "${target.role}",`,
-    '  "instruction": "给该 agent 的派发说明（强调其身份，禁止越界）"',
-    summaries.round_1_summary ? `\n已有第1轮总结（仅供你参考，勿全文转发给议事者原文）：\n${summaries.round_1_summary}` : '',
-    summaries.round_2_summary ? `\n已有第2轮总结：\n${summaries.round_2_summary}` : '',
-  ].filter(Boolean).join('\n');
-}
-
-function buildDeliberantPrompt({
-  round,
-  phase,
-  topic,
-  role,
-  roleLabel,
-  instruction,
-  context = {},
-}) {
-  const ctxLines = [];
-  if (context.round_1_summary) ctxLines.push(`第1轮主持总结：\n${context.round_1_summary}`);
-  if (context.round_2_summary) ctxLines.push(`第2轮主持总结：\n${context.round_2_summary}`);
-  return [
-    '【QiziShell 会议模式 · 议事发言】',
-    '硬约束：只从自身身份视角发言一次；不得评论其他 agent；不得看到其他 agent 原文。',
-    '',
-    `议题：${topic}`,
-    `你的身份(role)：${role}`,
-    `身份说明：${roleLabel || role}`,
-    `轮次：第 ${round} 轮 · ${phase === 'feedback' ? '反馈再论' : '论述'}`,
-    '',
-    instruction ? `主持指令：${instruction}` : '',
-    ctxLines.length ? `\n【你可见的上下文（仅主持总结）】\n${ctxLines.join('\n\n')}` : '',
-    '',
-    '请严格输出 JSON（不要其他文字）：',
-    '{',
-    `  "role": "${role}",`,
-    '  "perspective_check": "本次发言我严格在以下范围内:...",',
-    '  "content": "完整论述（500字内）",',
-    '  "out_of_scope_intent": ["我注意到X,但故意不展开,因为不在我身份内"]',
-    '}',
-  ].filter(Boolean).join('\n');
-}
-
-function buildModeratorRoundSummaryPrompt({
-  round,
-  topic,
-  speeches,
-  finalRound = false,
-}) {
-  const body = speeches.map((s) => (
-    `[${s.agentLabel || s.agentId} / ${s.role}]\n${s.content}`
-  )).join('\n\n');
-  return [
-    '【QiziShell 会议模式 · 主持总结】',
-    `请整合第 ${round} 轮发言，提取共识与分歧。${finalRound ? '这是最终总结，必须指定 assignee（agentId）。' : ''}`,
-    `议题：${topic}`,
-    '',
-    '本轮发言（仅主持可见原文）：',
-    body,
-    '',
-    '输出 JSON：',
-    '{',
-    '  "type": "round_summary",',
-    `  "round": ${round},`,
-    '  "summary": "完整总结",',
-    '  "consensus": "共识点",',
-    '  "disagreements": "分歧点",',
-    finalRound ? '  "assignee": "agentId",' : '',
-    finalRound ? '  "conclusion": "最终结论",' : '',
-    '}',
-  ].filter(Boolean).join('\n');
-}
-
-function buildExecDispatchPrompt({ topic, summary, assigneeLabel, assigneeId }) {
-  return [
-    '【QiziShell 会议模式 · 执行派活】',
-    `议题：${topic}`,
-    `你被指定为执行人（${assigneeLabel || assigneeId}）。`,
-    '',
-    '会议最终总结：',
-    summary,
-    '',
-    '请确认接收并开始执行。输出 JSON：',
-    '{',
-    '  "type": "exec_ack",',
-    `  "assignee": "${assigneeId}",`,
-    '  "ack": "确认接收",',
-    '  "plan": "执行计划（简短）"',
-    '}',
-  ].join('\n');
-}
-
-function buildDeliberantRetryPrompt(reason) {
-  return `上次回复不符合会议协议：${reason}。请仅输出符合规范的 JSON，不要其他文字。`;
-}
-
 module.exports = {
   MEETING_A2A_NAMESPACE,
   MEETING_ID_PREFIX,
-  MEETING_STATES,
-  MAX_JSON_RETRIES,
   MEETING_PARTICIPANT_SOFT_CHARS,
   MEETING_PARTICIPANT_HARD_CHARS,
   MEETING_MODERATOR_SOFT_CHARS,
@@ -984,8 +689,6 @@ module.exports = {
   MEETING_MODERATOR_SUMMARY_HARD_CHARS,
   MEETING_MODERATOR_FINAL_SOFT_CHARS,
   MEETING_MODERATOR_FINAL_HARD_CHARS,
-  MEETING_MODERATOR_MAX_CHARS,
-  MEETING_PARTICIPANT_MAX_CHARS,
   MEETING_TRANSCRIPT_MSG_CHARS,
   MEETING_TRANSCRIPT_TOTAL_CHARS,
   normalizeRoundCount,
@@ -993,18 +696,13 @@ module.exports = {
   meetingSpeechGuidance,
   meetingSummaryGuidance,
   capMeetingSpeech,
-  truncateMeetingSpeech,
   computeMaxRelayTurns,
-  resolveRosterLabel,
   buildMeetingSessionKey,
   isMeetingA2ASessionKey,
-  isMeetingGroupSessionKey,
   buildParticipantGroupPrompt,
   MEETING_ADJOURN_KEYWORD,
   hasMeetingAdjournedMarker,
   meetingAdjournInstruction,
-  isMeetingCompleteText,
-  isMeetingClosingMessage,
   isModeratorPostCloseStub,
   buildModeratorBriefingMessage,
   buildModeratorSpeakNowMessage,
@@ -1019,13 +717,4 @@ module.exports = {
   buildMeetingRequirementSections,
   buildPriorTopicsSection,
   extractMeetingFinalSummaryText,
-  extractJsonFromText,
-  validateDeliberantOutput,
-  validateModeratorSummary,
-  buildModeratorInitPrompt,
-  buildModeratorDispatchPrompt,
-  buildDeliberantPrompt,
-  buildModeratorRoundSummaryPrompt,
-  buildExecDispatchPrompt,
-  buildDeliberantRetryPrompt,
 };

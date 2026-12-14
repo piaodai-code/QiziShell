@@ -43,6 +43,16 @@ function participant(agentId, text) {
   return { who: 'them', speakerAgentId: agentId, text };
 }
 
+function sectionsFromGenerated(body) {
+  const sections = {};
+  for (const chunk of String(body || '').split(/\n(?=## )/)) {
+    const match = /^## ([^\n]+)\n?([\s\S]*)$/.exec(chunk.trim());
+    if (!match) continue;
+    sections[match[1].trim()] = match[2].trim();
+  }
+  return sections;
+}
+
 function runCase(name, fn) {
   try {
     fn();
@@ -88,16 +98,12 @@ runCase('阅读报告写进主持与议事要求', () => {
     if (!chunk.includes('不要重复读取')) throw new Error(`${title} 缺少不要重复读取`);
   }
   if (!body.includes('## 阅读报告')) throw new Error('缺少阅读报告章节');
-  const parsed = parseMeetingRequirementSections(`---\ntopic: "t"\n---\n${body}`);
-  if (!parsed.ok) throw new Error(parsed.error || '解析失败');
-  const count = (parsed.sections['主持启动任务书'].match(/首次发言前读一次全文/g) || []).length;
+  const count = (sectionsFromGenerated(body)['主持启动任务书'].match(/首次发言前读一次全文/g) || []).length;
   if (count !== 1) throw new Error(`强制阅读被写了 ${count} 次`);
 });
 
 runCase('开会时不把文件里没有的阅读报告临时补上', () => {
-  const body = buildMeetingRequirementSections();
-  const parsed = parseMeetingRequirementSections(`---\ntopic: "t"\n---\n${body}`);
-  if (!parsed.ok) throw new Error(parsed.error || '解析失败');
+  const sections = sectionsFromGenerated(buildMeetingRequirementSections());
   const path = '/srv/reports/old.md';
   const message = buildModeratorBriefingMessage({
     topic: 't',
@@ -106,21 +112,19 @@ runCase('开会时不把文件里没有的阅读报告临时补上', () => {
     readingReport: path,
     moderator: { agentId: 'qi_zi', label: '启孜' },
     participants: [{ agentId: 'mo_bao', label: '墨宝' }],
-    requirements: parsed.sections,
+    requirements: sections,
   });
   if (message.includes('先读报告') || message.includes(path)) {
     throw new Error('未写入文件的阅读报告被临时拼进了任务书');
   }
-  const savedBody = buildMeetingRequirementSections(path);
-  const saved = parseMeetingRequirementSections(`---\ntopic: "t"\n---\n${savedBody}`);
-  if (!saved.ok) throw new Error(saved.error || '解析失败');
+  const saved = sectionsFromGenerated(buildMeetingRequirementSections(path));
   const fromFile = buildModeratorBriefingMessage({
     topic: 't',
     draft: '底稿',
     readingReport: '',
     moderator: { agentId: 'qi_zi', label: '启孜' },
     participants: [{ agentId: 'mo_bao', label: '墨宝' }],
-    requirements: saved.sections,
+    requirements: saved,
   });
   if (!fromFile.includes('首次发言前读一次全文') || !fromFile.includes(path)) {
     throw new Error('已保存的强制阅读没有随任务书原文发出');
@@ -134,7 +138,7 @@ runCase('开会时不把文件里没有的阅读报告临时补上', () => {
     transcript: '',
     groupSessionKey: 'agent:mo_bao:a2a:qizi-x',
     readingReport: '',
-    requirements: saved.sections,
+    requirements: saved,
   });
   if (!participant.includes('首次发言前读一次全文') || !participant.includes(path)) {
     throw new Error('已保存的强制阅读没有随议事要求原文发出');
@@ -167,7 +171,7 @@ runCase('会议参数完整写入 OpenClaw 文件并可读回', () => {
     '会后接收：奶胖（nai_pang）',
     '讨论轮次：2',
     '不可与近 7 天旧题重复：是',
-    '首次发言前读一次全文',
+    'rulesVersion: 1',
     draft,
   ]) {
     if (!markdown.includes(line)) throw new Error(`文件缺少：${line}`);
@@ -178,11 +182,24 @@ runCase('会议参数完整写入 OpenClaw 文件并可读回', () => {
   if (preset.participantLabels[0] !== '墨宝') throw new Error('议事名字没有读回');
   if (preset.postMeetingExecLabel !== '奶胖') throw new Error('会后接收人名字没有读回');
   if (preset.readingReport !== '/srv/reports/weekly.md') throw new Error('阅读报告没有读回');
-  const parsed = parseMeetingRequirementSections(markdown);
-  if (!parsed.ok) throw new Error(parsed.error || '底稿里的标题冲掉了会议要求');
-  if (parsed.sections['篇幅与收尾'].includes('这是底稿里的标题')) {
-    throw new Error('底稿标题覆盖了正式的篇幅与收尾');
+  if (markdown.includes('## 主持启动任务书') || markdown.includes('## 篇幅与收尾\n- 议事建议')) {
+    throw new Error('生成的规则被写进了预设文件');
   }
+  const parsed = parseMeetingRequirementSections(markdown);
+  if (!parsed.ok) throw new Error(parsed.error || '预设无法解析');
+  if (parsed.customRequirements) throw new Error('底稿标题被当成了自定义要求');
+  const withCustom = buildMeetingPresetMarkdown({
+    topic: '口播',
+    moderatorAgentId: 'qi_zi',
+    participantAgentIds: ['mo_bao'],
+    customRequirements: '收尾时先写结论',
+    roundCount: 2,
+  });
+  const customPreset = presetFromMarkdown(withCustom, 'mcustom');
+  if (customPreset.customRequirements !== '收尾时先写结论') throw new Error('自定义要求没有读回');
+  const oldFile = '---\ntopic: "旧会"\nmoderatorAgentId: "qi_zi"\nroundCount: 2\n---\n# 旧会\n## 讨论底稿\n底稿\n';
+  const oldParsed = parseMeetingRequirementSections(oldFile);
+  if (!oldParsed.ok) throw new Error(oldParsed.error || '旧预设缺少规则段时报错了');
   const empty = buildMeetingPresetMarkdown({
     topic: '空参数',
     moderatorAgentId: 'qi_zi',
@@ -201,7 +218,7 @@ runCase('开始会议临时附上本次底稿和已保存底稿', () => {
     savedDraft: '上次保存的底稿',
     moderator: { agentId: 'qi_zi', label: '启孜' },
     participants: [{ agentId: 'mo_bao', label: '墨宝' }],
-    requirements: parseMeetingRequirementSections(`---\ntopic: "t"\n---\n${buildMeetingRequirementSections()}`).sections,
+    requirements: sectionsFromGenerated(buildMeetingRequirementSections()),
   });
   if (!message.includes('## 本次讨论底稿') || !message.includes('今天的新素材')) {
     throw new Error('本次底稿没有附上');
@@ -215,7 +232,7 @@ runCase('开始会议临时附上本次底稿和已保存底稿', () => {
     savedDraft: '同一份',
     moderator: { agentId: 'qi_zi', label: '启孜' },
     participants: [{ agentId: 'mo_bao', label: '墨宝' }],
-    requirements: parseMeetingRequirementSections(`---\ntopic: "t"\n---\n${buildMeetingRequirementSections()}`).sections,
+    requirements: sectionsFromGenerated(buildMeetingRequirementSections()),
   });
   if (same.includes('## 已保存的讨论底稿')) throw new Error('相同底稿被附了两遍');
 });
@@ -226,7 +243,7 @@ runCase('任务书要求主持立刻开口，不要先查系统', () => {
     draft: '底稿',
     moderator: { agentId: 'qi_zi', label: '启孜' },
     participants: [{ agentId: 'mo_bao', label: '墨宝' }],
-    requirements: parseMeetingRequirementSections(`---\ntopic: "t"\n---\n${buildMeetingRequirementSections()}`).sections,
+    requirements: sectionsFromGenerated(buildMeetingRequirementSections()),
   });
   if (!message.includes('不要调用 exec')) throw new Error('任务书没有禁止工具');
   if (!message.includes('不要先调用工具')) throw new Error('任务书结尾没有要求立刻开口');
@@ -273,9 +290,7 @@ function relayConfig(extra = {}) {
     participantAgentIds: ['nai_pang', 'mo_bao'],
     participantLabels: ['奈胖', '墨宝'],
     roundCount: 2,
-    meetingRequirements: parseMeetingRequirementSections(
-      `---\ntopic: "选题"\n---\n${buildMeetingRequirementSections()}`,
-    ).sections,
+    meetingRequirements: { rulesVersion: 1 },
     agentCatalog: [
       { id: MOD, label: '启孜', emoji: '🦞', avatarDataUrl: 'data:image/png;base64,aaaa' },
       { id: 'nai_pang', label: '奈胖', emoji: '🐼', avatarDataUrl: 'data:image/png;base64,bbbb' },

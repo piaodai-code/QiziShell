@@ -32,6 +32,7 @@ const rendererFiles = [
   'history.js',
   'keepalive.js',
   'maintaining.js',
+  'monitoring.js',
   'meeting-help.js',
   'meeting-preset-store.js',
   'meeting-ui.js',
@@ -47,6 +48,7 @@ const sharedRendererFiles = [
   'copy-edit-model.js',
   'message-compose.js',
   'message-time.js',
+  'meeting-common.js',
 ];
 
 const pageGlobals = {

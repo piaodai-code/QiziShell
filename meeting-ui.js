@@ -26,8 +26,11 @@
   let toastTimer = null;
   let priorTimer = null;
 
+  let savedCustomRequirements = '';
+
   function agentLabel(agent) {
-    return agent?.label || agent?.name || agent?.id || 'Agent';
+    if (!agent) return 'Agent';
+    return window.MeetingCommon.resolveAgentLabel([agent], agent.id) || 'Agent';
   }
 
   function fillExecAgentOptions(agents) {
@@ -97,17 +100,14 @@
   }
 
   function applyRoundCount(roundCount) {
-    const value = Number(roundCount);
-    const target = value === 1 || value === 3 ? value : 2;
+    const target = window.MeetingCommon.normalizeRoundCount(roundCount);
     const input = modal.querySelector(`input[name="meeting-rounds"][value="${target}"]`);
     if (input) input.checked = true;
   }
 
   function collectRoundCount() {
     const checked = modal?.querySelector('input[name="meeting-rounds"]:checked');
-    const value = Number(checked?.value);
-    if (value === 1 || value === 2 || value === 3) return value;
-    return 2;
+    return window.MeetingCommon.normalizeRoundCount(checked?.value);
   }
 
   function collectParticipants() {
@@ -141,17 +141,12 @@
       }),
       roundCount,
       noRepeatPastTopics: Boolean(noRepeatInput?.checked),
+      customRequirements: savedCustomRequirements,
     };
   }
 
   function formatPriorDate(iso) {
-    const date = new Date(iso);
-    if (Number.isNaN(date.getTime())) return '';
-    const parts = window.MessageTime?.localParts?.(date.getTime());
-    if (!parts) return '';
-    const month = String(parts.month).padStart(2, '0');
-    const day = String(parts.day).padStart(2, '0');
-    return `${month}-${day}`;
+    return window.MeetingCommon.formatDateYmd(iso);
   }
 
   function schedulePriorStatus() {
@@ -220,6 +215,7 @@
     renderParticipantCheckboxes(catalogAgents, preset.participantAgentIds || []);
     applyRoundCount(preset.roundCount);
     if (noRepeatInput) noRepeatInput.checked = Boolean(preset.noRepeatPastTopics);
+    savedCustomRequirements = String(preset.customRequirements || '').trim();
     schedulePriorStatus();
   }
 
@@ -234,6 +230,7 @@
     }
     applyRoundCount(2);
     if (noRepeatInput) noRepeatInput.checked = false;
+    savedCustomRequirements = '';
     schedulePriorStatus();
     syncParticipantsWithModerator();
   }
@@ -492,6 +489,7 @@
       participantAgentIds,
       roundCount,
       noRepeatPastTopics: Boolean(noRepeatInput?.checked),
+      customRequirements: savedCustomRequirements,
       agentCatalog,
     };
 

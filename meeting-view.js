@@ -221,14 +221,7 @@
   }
 
   function formatRecordDate(iso) {
-    if (!iso) return '';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    const parts = window.MessageTime?.localParts?.(d.getTime());
-    if (!parts) return '';
-    const m = String(parts.month).padStart(2, '0');
-    const day = String(parts.day).padStart(2, '0');
-    return `${parts.year}-${m}-${day}`;
+    return window.MeetingCommon.formatDateYmd(iso);
   }
 
   function recordOptionLabel(entry, { live = false } = {}) {
@@ -244,8 +237,7 @@
   }
 
   function agentLabel(agentId) {
-    const info = agentInfo(agentId);
-    return info?.label || info?.name || agentId || 'Agent';
+    return window.MeetingCommon.resolveAgentLabel([...agentCatalog.values()], agentId) || 'Agent';
   }
 
   function isEmojiLike(text) {

@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const { createMeetingTranscript } = require('./meeting-transcript');
+const { normalizeRoundCount } = require('./meeting-common');
 const {
   buildMeetingSessionKey,
   buildModeratorOpeningPrompt,
@@ -11,7 +12,6 @@ const {
   stripMeetingAdjournedLine,
   hasMeetingAdjournedMarker,
   capMeetingSpeech,
-  normalizeRoundCount,
   MEETING_MODERATOR_HARD_CHARS,
   MEETING_PARTICIPANT_HARD_CHARS,
 } = require('./meeting-protocol');
@@ -356,6 +356,7 @@ async function startMeetingGroupRelay(config, deps) {
     participants: roster,
     noRepeatPastTopics: noRepeatActive,
     priorTopicSummaries,
+    customRequirements: config.customRequirements || config.meetingRequirements?.customRequirements || '',
   });
 
   onEvent?.({

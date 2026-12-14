@@ -1,10 +1,7 @@
 const { saveMeetingRecord, listMeetingRecords, loadMeetingRecordFile, loadMeetingRecordById } = require('./meeting-store');
 const { extractMeetingFinalSummaryText } = require('./meeting-protocol');
-const {
-  isWithinLedgerWindow,
-  listPriorTopicSummaries,
-  recordMeetingDecision,
-} = require('./meeting-topic-ledger');
+
+const LEDGER_MS = 7 * 24 * 60 * 60 * 1000;
 
 const RECORD_ID_RE = /^[a-z0-9][a-z0-9-]{0,80}$/;
 const RECORD_MAX_CHARS = 2_000_000;
@@ -12,6 +9,17 @@ const SUMMARY_STORE_CHARS = 8000;
 
 let recordsApi = 'unknown';
 let migration = null;
+
+function isWithinLedgerWindow(iso, now = Date.now()) {
+  const time = new Date(iso).getTime();
+  return Number.isFinite(time) && now - time <= LEDGER_MS && time <= now + 60_000;
+}
+
+function priorTopicExcerpt(text) {
+  const line = String(text || '').replace(/\s+/g, ' ').trim();
+  if (line.length <= 80) return line;
+  return `${line.slice(0, 80)}…`;
+}
 
 function isMissingMethod(err) {
   const text = `${err?.message || ''} ${err?.code || ''}`;
@@ -69,6 +77,7 @@ function parseStoredRecord(raw) {
 async function migrateLocalRecords(request) {
   if (recordsApi === 'missing' || migration) return migration;
   const local = listMeetingRecords(500);
+  // 本机 meetings 目录为空就跳过。这段一次性迁移可在下个版本删除。
   if (!local.length) return null;
   migration = (async () => {
     for (const entry of local) {
@@ -151,7 +160,6 @@ async function saveFinishedMeeting(request, record) {
       const message = err?.message || String(err);
       try {
         saveMeetingRecord(prepared);
-        recordMeetingDecision(prepared);
       } catch (localErr) {
         return { ok: false, error: message || localErr.message };
       }
@@ -160,7 +168,6 @@ async function saveFinishedMeeting(request, record) {
   }
   try {
     saveMeetingRecord(prepared);
-    recordMeetingDecision(prepared);
   } catch (err) {
     return { ok: false, error: err.message || String(err) };
   }
@@ -244,8 +251,7 @@ async function listPriorSummaries(request, topic, options = {}) {
       else console.error('[qizi] 读取往期会议失败', err?.message || err);
     }
   }
-  if (localEntries.length) return localEntries;
-  return listPriorTopicSummaries(key);
+  return localEntries;
 }
 
 module.exports = {
@@ -254,4 +260,5 @@ module.exports = {
   saveFinishedMeeting,
   loadFinishedMeeting,
   listPriorSummaries,
+  priorTopicExcerpt,
 };

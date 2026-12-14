@@ -1,5 +1,7 @@
 const crypto = require('crypto');
-const { buildMeetingRequirementSections } = require('./meeting-protocol');
+const { normalizeRoundCount } = require('./meeting-common');
+
+const MEETING_RULES_VERSION = 1;
 
 const PRESET_ID_RE = /^[a-z0-9][a-z0-9-]{0,80}$/;
 
@@ -57,7 +59,8 @@ function buildMeetingPresetMarkdown(preset) {
   const moderatorAgentId = String(preset.moderatorAgentId || '').trim();
   const execId = String(preset.postMeetingExecAgentId || '').trim();
   const execLabel = String(preset.postMeetingExecLabel || '').trim();
-  const roundCount = preset.roundCount === 1 || preset.roundCount === 3 ? preset.roundCount : 2;
+  const roundCount = normalizeRoundCount(preset.roundCount);
+  const customRequirements = String(preset.customRequirements || '').trim();
   const roster = participants.length
     ? participants.map((id, index) => {
       const label = participantLabels[index] || id;
@@ -81,6 +84,7 @@ function buildMeetingPresetMarkdown(preset) {
     `postMeetingExecLabel: ${yamlScalar(execLabel)}`,
     `roundCount: ${roundCount}`,
     `noRepeatPastTopics: ${preset.noRepeatPastTopics ? 'true' : 'false'}`,
+    `rulesVersion: ${MEETING_RULES_VERSION}`,
     `savedAt: ${yamlScalar(savedAt)}`,
     '---',
     '',
@@ -102,8 +106,7 @@ function buildMeetingPresetMarkdown(preset) {
     '## 讨论底稿',
     '',
     draft || '无',
-    '',
-    buildMeetingRequirementSections(readingReport),
+    ...(customRequirements ? ['', '## 自定义要求', '', customRequirements] : []),
     '',
   ].join('\n');
 }
@@ -164,41 +167,33 @@ function presetFromMarkdown(markdown, id) {
       : [],
     postMeetingExecAgentId: String(data.postMeetingExecAgentId || '').trim(),
     postMeetingExecLabel: String(data.postMeetingExecLabel || '').trim(),
-    roundCount: roundCount === 1 || roundCount === 3 ? roundCount : 2,
+    roundCount: normalizeRoundCount(roundCount),
     noRepeatPastTopics: data.noRepeatPastTopics === true,
+    rulesVersion: Number(data.rulesVersion) || 0,
+    customRequirements: extractCustomRequirements(markdown),
     savedAtMs: Number.isFinite(savedAtMs) ? savedAtMs : Date.now(),
   };
 }
 
-const REQUIRED_MEETING_SECTIONS = [
-  '篇幅与收尾',
-  '主持启动任务书',
-  '主持过程中的要求',
-  '当轮总结',
-  '最终总结',
-  '议事发言要求',
-  '往期主题',
-];
+function extractCustomRequirements(markdown) {
+  const body = String(markdown || '').replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
+  const marker = '\n## 自定义要求';
+  const at = body.lastIndexOf(marker);
+  if (at < 0) return '';
+  const rest = body.slice(at + marker.length).replace(/^\r?\n/, '');
+  return rest.trim();
+}
 
 function parseMeetingRequirementSections(markdown) {
   const source = String(markdown || '');
   if (!source.trim()) {
     return { ok: false, error: '未找到已保存的会议，请先保存再开始' };
   }
-  const body = source.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '');
-  const sections = {};
-  for (const chunk of body.split(/\n(?=## )/)) {
-    const match = /^## ([^\n]+)\n?([\s\S]*)$/.exec(chunk.trim());
-    if (!match) continue;
-    const title = match[1].trim();
-    const text = match[2].trim();
-    if (title) sections[title] = text;
-  }
-  const missing = REQUIRED_MEETING_SECTIONS.filter((title) => !sections[title]);
-  if (missing.length) {
-    return { ok: false, error: `会议要求缺少：${missing.join('、')}`, missing };
-  }
-  return { ok: true, sections };
+  return {
+    ok: true,
+    sections: {},
+    customRequirements: extractCustomRequirements(source),
+  };
 }
 
 function unsavedMeetingParameters(config, preset) {
@@ -210,9 +205,9 @@ function unsavedMeetingParameters(config, preset) {
   same('阅读报告', config?.readingReport, preset?.readingReport);
   same('主持', config?.moderatorAgentId, preset?.moderatorAgentId);
   same('会后接收', config?.postMeetingExecAgentId, preset?.postMeetingExecAgentId);
-  const formRounds = Number(config?.roundCount);
-  const savedRounds = Number(preset?.roundCount);
-  if ((formRounds === 1 || formRounds === 3 ? formRounds : 2) !== savedRounds) drifted.push('讨论轮次');
+  if (normalizeRoundCount(config?.roundCount) !== normalizeRoundCount(preset?.roundCount)) {
+    drifted.push('讨论轮次');
+  }
   if (Boolean(config?.noRepeatPastTopics) !== Boolean(preset?.noRepeatPastTopics)) {
     drifted.push('不可与往日主题重复');
   }
@@ -225,7 +220,7 @@ function unsavedMeetingParameters(config, preset) {
 
 module.exports = {
   PRESET_ID_RE,
-  REQUIRED_MEETING_SECTIONS,
+  MEETING_RULES_VERSION,
   meetingPresetId,
   buildMeetingPresetMarkdown,
   presetFromMarkdown,

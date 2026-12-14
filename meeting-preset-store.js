@@ -30,7 +30,7 @@
   function normalizePreset(raw) {
     const topic = normalizeTopic(raw?.topic);
     if (!topic) return null;
-    const roundCount = Number(raw?.roundCount);
+    const roundCount = window.MeetingCommon.normalizeRoundCount(raw?.roundCount);
     return {
       id: String(raw?.id || '').trim(),
       topic,
@@ -47,7 +47,8 @@
       participantLabels: Array.isArray(raw?.participantLabels)
         ? raw.participantLabels.map((label) => String(label || '').trim())
         : [],
-      roundCount: roundCount === 1 || roundCount === 3 ? roundCount : 2,
+      roundCount,
+      customRequirements: String(raw?.customRequirements || '').trim(),
       noRepeatPastTopics: Boolean(raw?.noRepeatPastTopics),
       savedAtMs: Number(raw?.savedAtMs) || Date.now(),
     };

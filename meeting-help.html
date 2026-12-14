@@ -107,19 +107,10 @@ openclaw plugins enable qizi-meetings</pre>
     <p>热加载和 <code>plugins reload</code> 不会把新方法挂进正在跑的网关。装完后按这台机器现有的方式重启 Gateway（launchd、systemd 或现有进程），不要另起一个网关。重启后日志里应能看到 <code>qizi-meetings</code>。</p>
 
     <h2>一篇会议文件里必须有的内容</h2>
-    <p>QiziShell 点「保存会议」时会自己写成下面的形状：文首是参数，后面是七节会议要求。开始会议时会按议题读回这七节。某一节被删掉、删到只剩标题，或整篇读失败，开会会直接报错，不会退回程序里写死的规则。所以这七个标题必须原样保留，而且标题下面要有正文：</p>
-    <ul>
-      <li><code>## 篇幅与收尾</code></li>
-      <li><code>## 主持启动任务书</code></li>
-      <li><code>## 主持过程中的要求</code></li>
-      <li><code>## 当轮总结</code></li>
-      <li><code>## 最终总结</code></li>
-      <li><code>## 议事发言要求</code></li>
-      <li><code>## 往期主题</code></li>
-    </ul>
-    <p>文首字段是：<code>topic</code>、<code>goal</code>、<code>draft</code>、<code>readingReport</code>、<code>moderatorAgentId</code>、<code>moderatorLabel</code>、<code>participantAgentIds</code>、<code>participantLabels</code>、<code>postMeetingExecAgentId</code>、<code>postMeetingExecLabel</code>、<code>roundCount</code>（1、2 或 3）、<code>noRepeatPastTopics</code>、<code>savedAt</code>。<code>readingReport</code> 是网关这台机器上的绝对路径，留空表示没有。正文「会议参数」一节必须把这些都写成 Agent 能直接读的句子，空着写「无」：议题、期望结论方向、阅读报告、讨论底稿、主持的名字和 agentId、每位议事的名字和 agentId、会后接收人的名字和 agentId、轮次、是否避开近 7 天旧题。讨论底稿全文写在「## 讨论底稿」。发言顺序由 QiziShell 按名单安排，主持不要用 @ 派发。</p>
-    <p>路径不为空时，规则里写：首次发言前读一次全文，之后不要重复读取，除非上下文里已经找不到报告内容。文件末尾再加一节 <code>## 阅读报告</code>，写上路径和同一条约束。留空时不要写这一节。</p>
-    <p>点「保存会议」会把当时的全部参数写进网关上的这篇 Markdown。之后若界面和这份文件一致，开始会议只读文件（讨论底稿除外）。讨论底稿每次都可以不同：开始时附上本次填写的底稿；文件里已有底稿且内容不同时，再附上已保存的全文。本次底稿不会覆盖文件。</p>
+    <p>QiziShell 点「保存会议」时写成：文首参数、<code>## 会议参数</code>、<code>## 讨论底稿</code>，以及可选的 <code>## 自定义要求</code>。规则由程序按当前版本生成，不再把生成的七节规则冻进文件。旧文件里的那七节会被忽略，不因为缺了某一节而拒绝开会。下次保存会写成新的形状。</p>
+    <p>文首字段是：<code>topic</code>、<code>goal</code>、<code>draft</code>、<code>readingReport</code>、<code>moderatorAgentId</code>、<code>moderatorLabel</code>、<code>participantAgentIds</code>、<code>participantLabels</code>、<code>postMeetingExecAgentId</code>、<code>postMeetingExecLabel</code>、<code>roundCount</code>（1、2 或 3）、<code>noRepeatPastTopics</code>、<code>rulesVersion</code>、<code>savedAt</code>。<code>readingReport</code> 是网关这台机器上的绝对路径，留空表示没有。正文「会议参数」把这些写成能直接读的句子，空着写「无」。讨论底稿全文写在「## 讨论底稿」，以文首的 <code>draft</code> 为准，底稿里的标题不会改规则。<code>## 自定义要求</code> 有内容时原样附在主持开场任务书末尾。发言顺序由 QiziShell 按名单安排，主持不要用 @ 派发。</p>
+    <p>阅读报告路径不为空时，开场和议事第一次发言前读一次全文，之后不要重复读取，除非上下文里已经找不到报告内容。</p>
+    <p>点「保存会议」会把当时的参数和底稿写进网关上的这篇 Markdown。之后若界面和这份文件一致，开始会议用文件里的参数，规则用程序里的当前版本。讨论底稿每次都可以不同：开始时用这一场填写的底稿，不把文件里的旧底稿再附一遍。本次底稿不会覆盖文件，除非再点保存。</p>
     <p>没保存也可以直接开始。这种临时会议用界面上填好的议题、底稿、阅读报告、期望结论方向、主持、议事、会后接收、轮次和是否避开旧题来开会，不先写会议文件。开完后仍保存会议内容；这套临时参数不写入已保存的会议。界面和已保存文件不一致时，也按临时会议开这一场，不改文件。</p>
 
     <h2>不要做的事</h2>
