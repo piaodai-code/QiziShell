@@ -7,7 +7,7 @@ const { KeepaliveClient, normalizeServerUrl, DEFAULT_PORT } = require('./keepali
 /** Notes the keep-alive window can drop into a folder. The program itself is packed on demand. */
 const GUIDE_FILES = {
   install: '服务端安装.md',
-  maintainer: '保活维护.md',
+  keepalive: '保活维护.md',
   publish: '日常发布.md',
 };
 
@@ -80,6 +80,46 @@ function packServerProgram(destDir) {
 }
 
 const PROBE_STALE_MS = 25000;
+const SERVICE_DOWN_GRACE_MS = 60 * 1000;
+const SERVICE_DOWN_REPEAT_MS = 5 * 60 * 1000;
+const SERVICE_DOWN_RETRY_MS = 60 * 1000;
+
+/**
+ * What to tell the ops agent about a keep-alive server that QiziShell cannot
+ * reach. `connecting` after an outage has already started still counts as down.
+ * A failed delivery is retried sooner than a delivered reminder.
+ */
+/** Same reminder clock as a dead keep-alive service, for one platform that is logged out. */
+function logoutReminderAction({ loggedOut, downSince, now, lastSentAt, announced, lastOk }) {
+  return serviceOutageAction({
+    linkState: loggedOut ? 'offline' : 'connected',
+    hasUrl: true,
+    downSince,
+    now,
+    lastSentAt,
+    announced,
+    lastOk,
+  });
+}
+
+function serviceOutageAction({
+  linkState,
+  hasUrl,
+  downSince,
+  now,
+  lastSentAt,
+  announced,
+  lastOk,
+}) {
+  if (!hasUrl || linkState === 'idle') return { type: 'clear' };
+  if (linkState === 'connected') return announced ? { type: 'recovered' } : { type: 'idle' };
+  const stillDown = linkState === 'offline' || (linkState === 'connecting' && downSince != null);
+  if (!stillDown) return { type: 'wait' };
+  if (downSince == null || now - downSince < SERVICE_DOWN_GRACE_MS) return { type: 'wait' };
+  const gap = lastOk ? SERVICE_DOWN_REPEAT_MS : SERVICE_DOWN_RETRY_MS;
+  if (lastSentAt == null || now - lastSentAt >= gap) return { type: 'alert' };
+  return { type: 'wait' };
+}
 
 function keepaliveLinkDown(link, state, now = Date.now()) {
   if (link?.state === 'offline') return true;
@@ -120,8 +160,8 @@ const OPERATIONS = {
 /**
  * The Chrome Keep-alive window: a remote control for the keep-alive server that
  * runs next to OpenClaw. Once a server address is saved, QiziShell keeps the
- * connection while it is running and forwards logout notices through the
- * Maintainer session it already has. The sandbox Chrome does not depend on it.
+ * connection while it is running and forwards logout notices to the ops agent.
+ * The sandbox Chrome does not depend on it.
  */
 function createKeepaliveFeature({
   app,
@@ -194,6 +234,83 @@ function createKeepaliveFeature({
   const inflight = new Set();
   let lastState = null;
   let relayTimer = null;
+  const logouts = new Map();
+  const outage = {
+    downSince: null,
+    lastSentAt: null,
+    announced: false,
+    lastOk: true,
+    sending: false,
+  };
+
+  function serviceOutageText(kind) {
+    const where = client.baseUrl || `http://127.0.0.1:${DEFAULT_PORT}`;
+    if (kind === 'recovered') {
+      return `【Chrome Keep-alive】保活服务已恢复（${where}）。不用再启动，也不要另写看门狗。`;
+    }
+    return [
+      `【Chrome Keep-alive】保活服务没有响应（${where}）。`,
+      '按《服务端安装》在含有 server.js 的目录再执行一次 node server.js。',
+      'curl 到 /api/state 已是 ok 就不要再启动。不要另写看门狗、cron 或别的进程来看护它。',
+    ].join('\n');
+  }
+
+  function noteServiceLink(link) {
+    const hasUrl = Boolean(client.baseUrl);
+    if (link?.state === 'offline' && hasUrl) {
+      if (outage.downSince == null) outage.downSince = Date.now();
+      return;
+    }
+    if (!hasUrl || link?.state === 'idle') {
+      outage.downSince = null;
+      outage.announced = false;
+      outage.lastSentAt = null;
+      outage.lastOk = true;
+    }
+  }
+
+  async function tickServiceOutage() {
+    if (typeof relayToMaintainer !== 'function' || outage.sending) return;
+    const action = serviceOutageAction({
+      linkState: client.link?.state,
+      hasUrl: Boolean(client.baseUrl),
+      downSince: outage.downSince,
+      now: Date.now(),
+      lastSentAt: outage.lastSentAt,
+      announced: outage.announced,
+      lastOk: outage.lastOk,
+    });
+    if (action.type === 'clear') {
+      outage.downSince = null;
+      outage.announced = false;
+      outage.lastSentAt = null;
+      outage.lastOk = true;
+      return;
+    }
+    if (action.type === 'idle') {
+      outage.downSince = null;
+      return;
+    }
+    if (action.type !== 'alert' && action.type !== 'recovered') return;
+    outage.sending = true;
+    try {
+      await relayToMaintainer(serviceOutageText(action.type));
+      outage.lastSentAt = Date.now();
+      outage.lastOk = true;
+      if (action.type === 'recovered') {
+        outage.announced = false;
+        outage.downSince = null;
+        outage.lastSentAt = null;
+      } else {
+        outage.announced = true;
+      }
+    } catch {
+      outage.lastSentAt = Date.now();
+      outage.lastOk = false;
+    } finally {
+      outage.sending = false;
+    }
+  }
 
   function relayText(platform) {
     const notice = platform.status?.notice;
@@ -211,12 +328,137 @@ function createKeepaliveFeature({
     ].filter(Boolean).join('\n');
   }
 
+  function platformLoggedOut(platform) {
+    const status = platform?.status;
+    return Boolean(status?.awaiting_login || status?.session?.status === 'logged_out');
+  }
+
+  function scriptTroubleText(platform) {
+    const notice = platform.status?.notice;
+    if (notice?.kind === 'script_trouble' && notice.text) return notice.text;
+    const title = `${platform.name || platform.platform_id}（${platform.platform_id}）`;
+    return `【Chrome Keep-alive】${title}的保活脚本连续没跑通，请对照现在的页面更新脚本。`;
+  }
+
+  function notePlatformReminders(state) {
+    const seen = new Set();
+    const now = Date.now();
+    for (const platform of state?.platforms || []) {
+      const id = platform.platform_id;
+      if (!id) continue;
+      const title = `${platform.name || id}（${id}）`;
+      const specs = [
+        {
+          key: `${id}:logged_out`,
+          kind: 'logged_out',
+          down: platformLoggedOut(platform),
+          text: relayText(platform),
+          recovered: `【Chrome Keep-alive】${title}已重新登录。不用再登录，也不要另写看门狗。`,
+          again: '还没登录上之前，大约每 5 分钟会再发一次，直到这个平台重新登录。不要另写看门狗。',
+        },
+        {
+          key: `${id}:script_trouble`,
+          kind: 'script_trouble',
+          down: Boolean(platform.status?.trouble?.open),
+          text: scriptTroubleText(platform),
+          recovered: `【Chrome Keep-alive】${title}的保活脚本已跑通。不用再改，也不要另写看门狗。`,
+          again: '还没跑通之前，大约每 5 分钟会再发一次，直到有一轮结果是 ok 且已登录。不要另写看门狗。',
+        },
+      ];
+      for (const spec of specs) {
+        seen.add(spec.key);
+        let row = logouts.get(spec.key);
+        if (!row) {
+          row = { downSince: null, lastSentAt: null, announced: false, lastOk: true, sending: false, down: false, text: '', noticeAt: 0, kind: spec.kind, platformId: id };
+          logouts.set(spec.key, row);
+        }
+        row.kind = spec.kind;
+        row.platformId = id;
+        row.text = spec.text;
+        row.recovered = spec.recovered;
+        row.again = spec.again;
+        row.down = spec.down;
+        if (!row.down) continue;
+        if (row.downSince == null) row.downSince = now;
+        const notice = platform.status?.notice;
+        if (
+          row.lastSentAt == null
+          && notice?.kind === spec.kind
+          && notice.state === 'sent'
+          && notice.at
+          && now - notice.at < SERVICE_DOWN_REPEAT_MS
+        ) {
+          row.lastSentAt = notice.at;
+          row.announced = true;
+          row.lastOk = true;
+          row.noticeAt = notice.at;
+        }
+      }
+    }
+    for (const key of logouts.keys()) {
+      if (!seen.has(key)) logouts.delete(key);
+    }
+  }
+
+  function reminderText(row, kind) {
+    if (kind === 'recovered') return row.recovered;
+    return row.text.includes('每 5 分钟') ? row.text : `${row.text}\n${row.again}`;
+  }
+
+  async function tickPlatformReminders() {
+    if (typeof relayToMaintainer !== 'function') return;
+    const now = Date.now();
+    for (const [, row] of logouts) {
+      if (row.sending) continue;
+      const action = logoutReminderAction({
+        loggedOut: row.down,
+        downSince: row.downSince,
+        now,
+        lastSentAt: row.lastSentAt,
+        announced: row.announced,
+        lastOk: row.lastOk,
+      });
+      if (action.type === 'idle') {
+        row.downSince = null;
+        continue;
+      }
+      if (action.type !== 'alert' && action.type !== 'recovered') continue;
+      row.sending = true;
+      try {
+        await relayToMaintainer(reminderText(row, action.type));
+        row.lastSentAt = Date.now();
+        row.lastOk = true;
+        if (action.type === 'recovered') {
+          row.announced = false;
+          row.downSince = null;
+          row.lastSentAt = null;
+          row.noticeAt = 0;
+        } else {
+          row.announced = true;
+          const platform = (lastState?.platforms || []).find((item) => item.platform_id === row.platformId);
+          const notice = platform?.status?.notice;
+          if (notice?.kind === row.kind && notice.state !== 'sent' && notice.at && notice.at !== row.noticeAt) {
+            row.noticeAt = notice.at;
+            client.request('POST', `/api/platforms/${row.platformId}/ack`, { at: notice.at }).catch(() => {});
+          }
+        }
+      } catch {
+        row.lastSentAt = Date.now();
+        row.lastOk = false;
+      } finally {
+        row.sending = false;
+      }
+    }
+  }
+
   function considerRelay(state) {
     lastState = state;
+    notePlatformReminders(state);
     if (typeof relayToMaintainer !== 'function') return;
     for (const platform of state?.platforms || []) {
       const notice = platform.status?.notice;
       const id = platform.platform_id;
+      if (notice?.kind === 'logged_out' || notice?.kind === 'script_trouble') continue;
       if (!notice?.kind || notice.state === 'sent' || notice.state === 'idle') {
         for (const key of [...relayed]) {
           if (key.startsWith(`${id}:`)) relayed.delete(key);
@@ -236,7 +478,7 @@ function createKeepaliveFeature({
           platformId: id,
           at: notice.at,
           ok: false,
-          error: err?.message || 'Maintainer 没连上',
+          error: err?.message || '运维消息没发出去',
         });
         clearTimeout(relayTimer);
         relayTimer = setTimeout(() => { if (lastState) considerRelay(lastState); }, 20000);
@@ -258,11 +500,19 @@ function createKeepaliveFeature({
     push('keepalive:state', state);
     considerRelay(state);
     publishKeepaliveAlert();
+    void tickPlatformReminders();
   });
   client.on('link', (link) => {
+    noteServiceLink(link);
     push('keepalive:link', link);
     publishKeepaliveAlert();
+    void tickServiceOutage();
   });
+  const outageTimer = setInterval(() => {
+    void tickServiceOutage();
+    void tickPlatformReminders();
+  }, 15000);
+  if (typeof outageTimer.unref === 'function') outageTimer.unref();
   const alertTimer = setInterval(publishKeepaliveAlert, 1000);
   if (typeof alertTimer.unref === 'function') alertTimer.unref();
 
@@ -315,7 +565,7 @@ function createKeepaliveFeature({
     created.on('closed', () => {
       cancelPresent(created);
       if (win === created) win = null;
-      // The socket stays up so a logout still reaches Maintainer while QiziShell
+      // The socket stays up so a logout still reaches the ops agent while QiziShell
       // is only sitting in the menu bar.
       syncDockVisibility();
     });
@@ -421,4 +671,13 @@ function createKeepaliveFeature({
   };
 }
 
-module.exports = { createKeepaliveFeature, platformKeepaliveLost, keepaliveLinkDown };
+module.exports = {
+  createKeepaliveFeature,
+  platformKeepaliveLost,
+  keepaliveLinkDown,
+  serviceOutageAction,
+  logoutReminderAction,
+  SERVICE_DOWN_GRACE_MS,
+  SERVICE_DOWN_REPEAT_MS,
+  SERVICE_DOWN_RETRY_MS,
+};

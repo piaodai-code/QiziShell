@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { normalizeOpsAgentId, normalizeOpsChannel } = require('./ops-route');
 const {
   DEFAULT_STT_CLOUD_URL,
   DEFAULT_STT_CLOUD_MODEL,
@@ -101,6 +102,8 @@ function createSettingsFeature({
         sttCloudUrl: normalizeSttCloudUrl(parsed.sttCloudUrl) || DEFAULT_STT_CLOUD_URL,
         sttCloudModel: normalizeSttCloudModel(parsed.sttCloudModel) || DEFAULT_STT_CLOUD_MODEL,
         sttCloudKey: typeof parsed.sttCloudKey === 'string' ? parsed.sttCloudKey.trim() : undefined,
+        opsAgentId: normalizeOpsAgentId(parsed.opsAgentId),
+        opsChannel: normalizeOpsChannel(parsed.opsChannel),
       };
     } catch {
       return {};
@@ -150,6 +153,12 @@ function createSettingsFeature({
       sttCloudKey: typeof next.sttCloudKey === 'string' && next.sttCloudKey.trim()
         ? next.sttCloudKey.trim()
         : current.sttCloudKey,
+      opsAgentId: next.opsAgentId == null
+        ? normalizeOpsAgentId(current.opsAgentId)
+        : normalizeOpsAgentId(next.opsAgentId),
+      opsChannel: Object.prototype.hasOwnProperty.call(next || {}, 'opsChannel')
+        ? normalizeOpsChannel(next.opsChannel)
+        : normalizeOpsChannel(current.opsChannel),
     };
     if (!merged.wsUrl) delete merged.wsUrl;
     if (!merged.token) delete merged.token;
@@ -157,6 +166,8 @@ function createSettingsFeature({
     if (!merged.debugMode) delete merged.debugMode;
     if (!merged.sttCloudKey) delete merged.sttCloudKey;
     if (merged.sttProvider !== 'cloud') delete merged.sttProvider;
+    if (!merged.opsChannel) delete merged.opsChannel;
+    if (merged.opsAgentId === 'main') delete merged.opsAgentId;
     fs.mkdirSync(path.dirname(SETTINGS_PATH), { recursive: true, mode: 0o700 });
     fs.writeFileSync(SETTINGS_PATH, JSON.stringify(merged, null, 2), { encoding: 'utf8', mode: 0o600 });
     if (process.platform === 'darwin') {
@@ -240,6 +251,8 @@ function createSettingsFeature({
       sttCloudUrl: shell.sttCloudUrl || DEFAULT_STT_CLOUD_URL,
       sttCloudModel: shell.sttCloudModel || DEFAULT_STT_CLOUD_MODEL,
       sttCloudKeySet: Boolean(shell.sttCloudKey),
+      opsAgentId: normalizeOpsAgentId(shell.opsAgentId),
+      opsChannelId: shell.opsChannel?.id || 'mac',
       debugMode: getRuntimeDebugMode(),
       debugModeSource: ENV_DEBUG_MODE ? 'env' : 'settings',
       envOverrides: Boolean(

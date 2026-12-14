@@ -1,6 +1,6 @@
 {
   "name": "qizi-shell",
-  "version": "0.3.16",
+  "version": "0.3.17",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -12,6 +12,7 @@
     "release": "bash scripts/release-mac.sh",
     "test:meeting-relay": "node scripts/meeting-relay-smoke.js",
     "test:private-channel": "node scripts/private-channel-smoke.js",
+    "test:ops-route": "node scripts/ops-route-smoke.js",
     "test:hermes-client": "node scripts/hermes-client-smoke.js",
     "test:gateway-disconnect": "node scripts/gateway-disconnect-smoke.js",
     "test:markdown-live": "node scripts/markdown-live-smoke.mjs",
@@ -52,6 +53,10 @@
       "index.html",
       "history.html",
       "hermes-client.js",
+      "ops-route.js",
+      "monitoring.html",
+      "monitoring.js",
+      "monitoring-preload.js",
       "maintaining-session.js",
       "maintaining.html",
       "maintaining.js",

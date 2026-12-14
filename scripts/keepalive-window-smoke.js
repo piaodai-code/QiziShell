@@ -200,12 +200,12 @@ async function main() {
     check(await page('document.querySelector(".ka-lamp").dataset.state') === 'ok', 'a live platform breathes green');
     check(await page('getComputedStyle(document.querySelector(".ka-lamp")).animationName') === 'ka-breathe', 'the green lamp breathes');
     await api('POST', '/api/platforms/channels_01/keepalive');
-    await api('POST', '/api/platforms/channels_01/lock', { owner: 'maintainer', reason: '发布视频' });
+    await api('POST', '/api/platforms/channels_01/lock', { owner: 'ops', reason: '发布视频' });
     await waitUntil(async () => /^\d+:\d{2}/.test(await text('.ka-lock-count')), 5000, 'the lock countdown to show');
     check(await page('document.querySelector(".ka-lock").classList.contains("is-locked")'), 'a held lock is red');
     await page('document.querySelector(".ka-events summary").click()');
     await shot('05-alive-locked');
-    await api('POST', '/api/platforms/channels_01/unlock', { owner: 'maintainer' });
+    await api('POST', '/api/platforms/channels_01/unlock', { owner: 'ops' });
     // Unlock schedules a DOM-only check. If that check runs after the API-style
     // logout below, it sees the dashboard and clears the logout. Let it finish first.
     await sleep(8000);
@@ -226,8 +226,8 @@ async function main() {
     check((await text('.ka-alert')).includes('平台接口返回未登录'), 'the card says why it counts as logged out');
     check(await page('document.querySelector(".ka-lamp").dataset.state') === 'lost', 'a failed keep-alive flashes red');
     check(await page('getComputedStyle(document.querySelector(".ka-lamp")).animationName') === 'ka-flash', 'the red lamp flashes');
-    await waitUntil(async () => (await text('.ka-alert')).includes('待通过本机已登录的 Maintainer 发出'), 5000, 'the logout notice to be pending');
-    check(true, 'an unsent notice waits for the Maintainer session');
+    await waitUntil(async () => (await text('.ka-alert')).includes('待发给运维 agent'), 5000, 'the logout notice to be pending');
+    check(true, 'an unsent notice waits for the ops agent');
     await shot('06-logged-out');
 
     console.log('edit dialog');

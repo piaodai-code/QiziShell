@@ -274,6 +274,156 @@ async function mapLimit(items, limit, fn) {
   return out;
 }
 
+function normalizeOverviewSnapshot(report, start, end) {
+  const agg = report?.aggregates || {};
+  const costByDate = new Map();
+  const rawCostDaily = Array.isArray(agg.costDaily) ? agg.costDaily : [];
+  for (const row of rawCostDaily) {
+    const date = parseDay(row?.date);
+    if (!date) continue;
+    const bucket = costByDate.get(date) || {
+      date,
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+    };
+    bucket.input += amount(row.input);
+    bucket.output += amount(row.output);
+    bucket.cacheRead += amount(row.cacheRead);
+    bucket.cacheWrite += amount(row.cacheWrite);
+    costByDate.set(date, bucket);
+  }
+
+  const modelDaily = [];
+  const rawModelDaily = Array.isArray(agg.modelDaily) ? agg.modelDaily : [];
+  for (const row of rawModelDaily) {
+    const date = parseDay(row?.date);
+    if (!date) continue;
+    const tokens = amount(row.tokens ?? row.totalTokens);
+    const count = amount(row.count);
+    if (tokens <= 0 && count <= 0) continue;
+    modelDaily.push({
+      date,
+      provider: String(row.provider || '').trim(),
+      model: String(row.model || '').trim() || '未知模型',
+      tokens,
+      count,
+    });
+  }
+
+  const fallbackByModel = !rawModelDaily.length && Array.isArray(agg.byModel)
+    ? agg.byModel.map((row) => ({
+      provider: String(row?.provider || '').trim(),
+      model: String(row?.model || '').trim() || '未知模型',
+      tokens: amount(row?.totals?.totalTokens ?? row?.totalTokens),
+      count: amount(row?.count),
+    }))
+    : null;
+
+  return {
+    start,
+    end,
+    fetchedAt: Date.now(),
+    partial: isPartial(report?.cacheStatus),
+    costByDate,
+    modelDaily,
+    fallbackByModel,
+    fallbackAssistantMessages: amount(agg?.messages?.assistant),
+  };
+}
+
+function sliceDailyFromSnapshots(snapshots, start, end) {
+  const days = eachDay(start, end).map((date) => ({
+    date,
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+  }));
+  let requests = 0;
+  let partial = false;
+  for (const snapshot of snapshots || []) {
+    partial = partial || snapshot?.partial === true;
+    for (const day of days) {
+      const bucket = snapshot?.costByDate?.get(day.date);
+      if (!bucket) continue;
+      day.input += amount(bucket.input);
+      day.output += amount(bucket.output);
+      day.cacheRead += amount(bucket.cacheRead);
+      day.cacheWrite += amount(bucket.cacheWrite);
+    }
+    const rows = snapshot?.modelDaily || [];
+    if (!rows.length && amount(snapshot?.fallbackAssistantMessages) > 0) {
+      requests += amount(snapshot.fallbackAssistantMessages);
+    }
+    for (const row of rows) {
+      if (row.date >= start && row.date <= end) requests += amount(row.count);
+    }
+  }
+  let input = 0;
+  let output = 0;
+  for (const day of days) {
+    input += day.input;
+    output += day.output;
+  }
+  return { start, end, input, output, requests, partial, days };
+}
+
+function sliceModelsFromSnapshots(snapshots, start, end) {
+  const buckets = new Map();
+  let partial = false;
+  function add(provider, model, tokens) {
+    if (tokens <= 0) return;
+    const key = `${provider}\0${model}`;
+    const current = buckets.get(key) || { provider, model, total: 0 };
+    current.total += tokens;
+    buckets.set(key, current);
+  }
+  for (const snapshot of snapshots || []) {
+    partial = partial || snapshot?.partial === true;
+    const rows = snapshot?.modelDaily || [];
+    if (!rows.length && Array.isArray(snapshot?.fallbackByModel)) {
+      for (const row of snapshot.fallbackByModel) add(row.provider, row.model, amount(row.tokens));
+      continue;
+    }
+    for (const row of rows) {
+      if (row.date < start || row.date > end) continue;
+      add(row.provider, row.model, amount(row.tokens));
+    }
+  }
+  const modelCount = new Map();
+  for (const row of buckets.values()) modelCount.set(row.model, (modelCount.get(row.model) || 0) + 1);
+  const named = new Map();
+  for (const row of buckets.values()) {
+    const name = modelCount.get(row.model) > 1 && row.provider ? `${row.provider}/${row.model}` : row.model;
+    const current = named.get(name) || { name, total: 0 };
+    current.total += row.total;
+    named.set(name, current);
+  }
+  return {
+    start,
+    end,
+    partial,
+    models: [...named.values()]
+      .filter((row) => row.total > 0)
+      .sort((a, b) => b.total - a.total || a.name.localeCompare(b.name)),
+  };
+}
+
+function sliceHeatFromSnapshots(snapshots, start, end) {
+  const days = eachDay(start, end).map((date) => ({ date, total: 0 }));
+  let partial = false;
+  for (const snapshot of snapshots || []) {
+    partial = partial || snapshot?.partial === true;
+    for (const day of days) {
+      const bucket = snapshot?.costByDate?.get(day.date);
+      if (bucket) day.total += dayTokens(bucket);
+    }
+  }
+  return summarizeHeat(days, start, end, partial);
+}
+
 function presentModels(report) {
   const rows = Array.isArray(report?.aggregates?.byModel) ? report.aggregates.byModel : [];
   let requests = 0;
@@ -309,7 +459,26 @@ function createTokenFeature({
   isMaintainingWindowSender,
   openBesideMaintainer,
 }) {
+  const SNAPSHOT_SOFT_TTL_MS = 60_000;
+  const SNAPSHOT_HARD_TTL_MS = 300_000;
+  const SNAPSHOT_MAX_ENTRIES = 24;
+  const snapshotCache = new Map();
+  const inflightRequests = new Map();
   let sideContents = null;
+
+  function clearCache() {
+    snapshotCache.clear();
+    inflightRequests.clear();
+  }
+
+  function rememberSnapshot(key, snapshot) {
+    snapshotCache.delete(key);
+    snapshotCache.set(key, snapshot);
+    while (snapshotCache.size > SNAPSHOT_MAX_ENTRIES) {
+      const oldest = snapshotCache.keys().next().value;
+      snapshotCache.delete(oldest);
+    }
+  }
 
   function attach(contents) {
     sideContents = contents;
@@ -347,7 +516,7 @@ function createTokenFeature({
 
   ipcMain.handle('token:open', (event) => {
     if (!isMaintainingWindowSender(event)) return { ok: false, error: 'Forbidden' };
-    if (typeof openBesideMaintainer !== 'function') return { ok: false, error: 'Maintainer 没开' };
+    if (typeof openBesideMaintainer !== 'function') return { ok: false, error: 'Monitoring 没开' };
     const state = openBesideMaintainer('token');
     if (state?.ok && state.kind === 'token') shown();
     return state;
@@ -359,37 +528,91 @@ function createTokenFeature({
       const listed = await ask('agents.list', {});
       return { ok: true, agents: presentAgents(listed) };
     } catch (err) {
+      clearCache();
       return { ok: false, error: err?.message || '没有取到 agent' };
     }
   });
 
-  async function loadScope(scope, dailyRange, modelRange, timeZone) {
-    const sameRange = dailyRange.start === modelRange.start && dailyRange.end === modelRange.end;
-    const usage = (range) => ask('sessions.usage', {
+  function scopeCacheKey(scope, timeZone) {
+    const id = scope.agentScope === 'all' ? 'all' : `agent:${scope.agentId}`;
+    return `${id}|${timeZone}`;
+  }
+
+  async function fetchOverview(scope, start, end, timeZone) {
+    const params = {
       ...scope,
-      startDate: range.start,
-      endDate: range.end,
+      startDate: start,
+      endDate: end,
       mode: 'specific',
       timeZone,
+      projection: 'overview',
       limit: 1,
+    };
+    try {
+      return normalizeOverviewSnapshot(await ask('sessions.usage', params), start, end);
+    } catch (err) {
+      const message = String(err?.message || '');
+      if (!message.includes('INVALID_REQUEST') || !message.includes('projection')) throw err;
+      const retry = { ...params };
+      delete retry.projection;
+      return normalizeOverviewSnapshot(await ask('sessions.usage', retry), start, end);
+    }
+  }
+
+  function refreshInBackground(scope, fetchStart, fetchEnd, timeZone, storeKey) {
+    const flightKey = `${storeKey}|${fetchStart}|${fetchEnd}`;
+    if (inflightRequests.has(flightKey)) return;
+    const promise = fetchOverview(scope, fetchStart, fetchEnd, timeZone).then((snapshot) => {
+      rememberSnapshot(storeKey, snapshot);
+      return snapshot;
     });
-    const [cost, dailyUsage, modelUsage] = await Promise.all([
-      ask('usage.cost', {
-        ...scope,
-        startDate: dailyRange.start,
-        endDate: dailyRange.end,
-        mode: 'specific',
-        timeZone,
-      }),
-      usage(dailyRange),
-      sameRange ? Promise.resolve(null) : usage(modelRange),
-    ]);
-    const dailyCalls = presentModels(dailyUsage);
-    const daily = presentDaily(cost, dailyRange.start, dailyRange.end);
-    daily.requests = dailyCalls.requests;
-    daily.partial = daily.partial || dailyCalls.partial;
-    const modelReport = presentModels(modelUsage || dailyUsage);
-    return { daily, models: modelReport };
+    inflightRequests.set(flightKey, promise);
+    promise.finally(() => {
+      if (inflightRequests.get(flightKey) === promise) inflightRequests.delete(flightKey);
+    }).catch(() => {});
+  }
+
+  function getScopeSnapshot(scope, needStart, needEnd, timeZone, options) {
+    const cacheKey = scopeCacheKey(scope, timeZone);
+    const hy = halfYearRange(timeZone);
+    let fetchStart = needStart < hy.start ? needStart : hy.start;
+    let fetchEnd = needEnd > hy.end ? needEnd : hy.end;
+    let storeKey = cacheKey;
+    const whollyBefore = needEnd < hy.start;
+    if (whollyBefore || eachDay(fetchStart, fetchEnd).length > DAY_LIMIT) {
+      fetchStart = needStart;
+      fetchEnd = needEnd;
+      storeKey = `${cacheKey}|${needStart}:${needEnd}`;
+    }
+    const cached = snapshotCache.get(storeKey);
+    const covers = Boolean(cached && cached.start <= needStart && cached.end >= needEnd);
+    const age = cached ? Date.now() - cached.fetchedAt : Infinity;
+    const forceRefresh = options?.forceRefresh === true;
+    if (!forceRefresh && covers && age < SNAPSHOT_SOFT_TTL_MS) {
+      rememberSnapshot(storeKey, cached);
+      return Promise.resolve(cached);
+    }
+    if (!forceRefresh && covers && age < SNAPSHOT_HARD_TTL_MS) {
+      refreshInBackground(scope, fetchStart, fetchEnd, timeZone, storeKey);
+      rememberSnapshot(storeKey, cached);
+      return Promise.resolve(cached);
+    }
+    const flightKey = `${storeKey}|${fetchStart}|${fetchEnd}`;
+    const existing = inflightRequests.get(flightKey);
+    if (existing) return existing;
+    const promise = fetchOverview(scope, fetchStart, fetchEnd, timeZone).then((snapshot) => {
+      rememberSnapshot(storeKey, snapshot);
+      return snapshot;
+    });
+    inflightRequests.set(flightKey, promise);
+    promise.finally(() => {
+      if (inflightRequests.get(flightKey) === promise) inflightRequests.delete(flightKey);
+    }).catch(() => {});
+    return promise;
+  }
+
+  async function snapshotsFor(scopes, start, end, timeZone, forceRefresh) {
+    return mapLimit(scopes, 2, (scope) => getScopeSnapshot(scope, start, end, timeZone, { forceRefresh }));
   }
 
   ipcMain.handle('token:heatmap', async (event, payload) => {
@@ -398,17 +621,8 @@ function createTokenFeature({
     const range = halfYearRange(timeZone);
     try {
       const scopes = scopeList(payload?.agentIds);
-      const parts = await mapLimit(scopes, 3, async (scope) => {
-        const cost = await ask('usage.cost', {
-          ...scope,
-          startDate: range.start,
-          endDate: range.end,
-          mode: 'specific',
-          timeZone,
-        });
-        return presentHeat(cost, range.start, range.end);
-      });
-      return { ok: true, heat: mergeHeat(parts, range.start, range.end) };
+      const snapshots = await snapshotsFor(scopes, range.start, range.end, timeZone, payload?.forceRefresh === true);
+      return { ok: true, heat: sliceHeatFromSnapshots(snapshots, range.start, range.end) };
     } catch (err) {
       return { ok: false, error: err?.message || '没有取到用量' };
     }
@@ -427,18 +641,34 @@ function createTokenFeature({
     }
     try {
       const scopes = scopeList(payload?.agentIds);
-      const parts = await mapLimit(scopes, 3, (scope) => loadScope(scope, dailyRange, modelRange, timeZone));
+      const forceRefresh = payload?.forceRefresh === true;
+      const hy = halfYearRange(timeZone);
+      const inside = (range) => range.start >= hy.start && range.end <= hy.end;
+      let dailySnaps;
+      let modelSnaps;
+      if (inside(dailyRange) && inside(modelRange)) {
+        const needStart = dailyRange.start < modelRange.start ? dailyRange.start : modelRange.start;
+        const needEnd = dailyRange.end > modelRange.end ? dailyRange.end : modelRange.end;
+        dailySnaps = await snapshotsFor(scopes, needStart, needEnd, timeZone, forceRefresh);
+        modelSnaps = dailySnaps;
+      } else if (dailyRange.start === modelRange.start && dailyRange.end === modelRange.end) {
+        dailySnaps = await snapshotsFor(scopes, dailyRange.start, dailyRange.end, timeZone, forceRefresh);
+        modelSnaps = dailySnaps;
+      } else {
+        dailySnaps = await snapshotsFor(scopes, dailyRange.start, dailyRange.end, timeZone, forceRefresh);
+        modelSnaps = await snapshotsFor(scopes, modelRange.start, modelRange.end, timeZone, forceRefresh);
+      }
       return {
         ok: true,
-        daily: mergeDaily(parts.map((part) => part.daily), dailyRange.start, dailyRange.end),
-        models: mergeModels(parts.map((part) => part.models), modelRange.start, modelRange.end),
+        daily: sliceDailyFromSnapshots(dailySnaps, dailyRange.start, dailyRange.end),
+        models: sliceModelsFromSnapshots(modelSnaps, modelRange.start, modelRange.end),
       };
     } catch (err) {
       return { ok: false, error: err?.message || '没有取到用量' };
     }
   });
 
-  return { attach, shown };
+  return { attach, shown, clearCache };
 }
 
 module.exports = {
@@ -453,4 +683,8 @@ module.exports = {
   mergeModels,
   resolveRange,
   isPartial,
+  normalizeOverviewSnapshot,
+  sliceDailyFromSnapshots,
+  sliceModelsFromSnapshots,
+  sliceHeatFromSnapshots,
 };

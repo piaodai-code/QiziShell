@@ -471,10 +471,7 @@
   }
 
   function paintAgents() {
-    const rest = agents.filter((agent) => agent.id !== 'maintainer');
-    const maintainer = agents.find((agent) => agent.id === 'maintainer');
-    const divider = maintainer && rest.length ? '<div class="agent-divider" role="separator"></div>' : '';
-    agentList.innerHTML = `${rest.map(agentRow).join('')}${divider}${maintainer ? agentRow(maintainer) : ''}`;
+    agentList.innerHTML = agents.map(agentRow).join('');
   }
 
   let liveOpened = false;

@@ -81,7 +81,8 @@ if curl -sf -m 3 -o /dev/null "http://127.0.0.1:$PORT/api/state"; then
 fi
 cd "$ROOT" || exit 1
 mkdir -p "$DATA"
-nohup node server.js --port "$PORT" --data-dir "$DATA" >> "$DATA/keepalive.log" 2>&1 &
+# server.js leaves this process group itself and writes keepalive.log.
+node server.js --port "$PORT" --data-dir "$DATA"
 `;
   const launcherPath = path.join(macOs, 'launcher');
   fs.writeFileSync(launcherPath, launcher, { mode: 0o755 });

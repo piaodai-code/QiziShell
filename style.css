@@ -195,8 +195,9 @@ body.meeting-mode .titlebar-identity {
   transform: translateX(-50%);
   min-width: 260px;
   max-width: min(380px, 94vw);
-  max-height: min(420px, 72vh);
-  overflow: hidden;
+  max-height: calc(100vh - 96px);
+  overflow-x: hidden;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   background: #fff;
@@ -209,8 +210,6 @@ body.meeting-mode .titlebar-identity {
 .agent-popup-shell {
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  max-height: inherit;
 }
 .agent-popup-section {
   display: flex;
@@ -227,8 +226,7 @@ body.meeting-mode .titlebar-identity {
   background: #f3f9ff;
 }
 .agent-popup-section-agents {
-  flex: 1;
-  min-height: 0;
+  flex: none;
   padding: 8px 10px 10px;
   display: flex;
   flex-direction: column;
@@ -241,8 +239,7 @@ body.meeting-mode .titlebar-identity {
   letter-spacing: 0.02em;
 }
 .agent-popup-list {
-  overflow-y: auto;
-  max-height: min(300px, 52vh);
+  overflow: visible;
   display: flex;
   flex-direction: column;
   gap: 2px;

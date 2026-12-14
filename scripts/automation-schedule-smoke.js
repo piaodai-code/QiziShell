@@ -1,5 +1,13 @@
 const { formatSchedule, presentJobs, jobFailure, callGatewayWithRetry } = require('../automation-main');
-const { platformKeepaliveLost, keepaliveLinkDown } = require('../keepalive-main');
+const {
+  platformKeepaliveLost,
+  keepaliveLinkDown,
+  serviceOutageAction,
+  logoutReminderAction,
+  SERVICE_DOWN_GRACE_MS,
+  SERVICE_DOWN_REPEAT_MS,
+  SERVICE_DOWN_RETRY_MS,
+} = require('../keepalive-main');
 
 let passed = 0;
 function check(condition, label) {
@@ -36,6 +44,30 @@ const fresh = { platforms: [{ status: { last_heartbeat_at: 10_000 } }] };
 check(keepaliveLinkDown({ state: 'connected' }, fresh, 20_000) === false, 'a fresh heartbeat keeps the Keep-alive button quiet');
 check(keepaliveLinkDown({ state: 'connected' }, fresh, 40_000) === true, 'a stale heartbeat lights the Keep-alive button');
 check(keepaliveLinkDown({ state: 'offline' }, fresh, 11_000) === true, 'an offline keep-alive service lights the Keep-alive button');
+
+const downFor = (ms, extra = {}) => serviceOutageAction({
+  linkState: 'offline',
+  hasUrl: true,
+  downSince: 0,
+  now: ms,
+  lastSentAt: null,
+  announced: false,
+  lastOk: true,
+  ...extra,
+});
+check(downFor(SERVICE_DOWN_GRACE_MS - 1).type === 'wait', 'a keep-alive outage waits out the first minute');
+check(downFor(SERVICE_DOWN_GRACE_MS).type === 'alert', 'a keep-alive outage is reported once the minute is up');
+check(downFor(SERVICE_DOWN_GRACE_MS + SERVICE_DOWN_REPEAT_MS - 1, { lastSentAt: SERVICE_DOWN_GRACE_MS, announced: true }).type === 'wait', 'a delivered outage is not repeated before five minutes');
+check(downFor(SERVICE_DOWN_GRACE_MS + SERVICE_DOWN_REPEAT_MS, { lastSentAt: SERVICE_DOWN_GRACE_MS, announced: true }).type === 'alert', 'a delivered outage is repeated after five minutes');
+check(downFor(SERVICE_DOWN_GRACE_MS + SERVICE_DOWN_RETRY_MS, { lastSentAt: SERVICE_DOWN_GRACE_MS, announced: false, lastOk: false }).type === 'alert', 'a failed outage delivery is tried again after a minute');
+check(serviceOutageAction({ linkState: 'connecting', hasUrl: true, downSince: 0, now: SERVICE_DOWN_GRACE_MS, lastSentAt: null, announced: false, lastOk: true }).type === 'alert', 'reconnecting during an outage still counts as down');
+check(serviceOutageAction({ linkState: 'connected', hasUrl: true, downSince: 0, now: 1, lastSentAt: 0, announced: true, lastOk: true }).type === 'recovered', 'a returning keep-alive service is reported once');
+check(serviceOutageAction({ linkState: 'connected', hasUrl: true, downSince: null, now: 1, lastSentAt: null, announced: false, lastOk: true }).type === 'idle', 'a healthy keep-alive service stays quiet');
+check(serviceOutageAction({ linkState: 'offline', hasUrl: false, downSince: 0, now: SERVICE_DOWN_GRACE_MS, lastSentAt: null, announced: false, lastOk: true }).type === 'clear', 'an unset keep-alive address is not an outage');
+check(logoutReminderAction({ loggedOut: true, downSince: 0, now: SERVICE_DOWN_GRACE_MS, lastSentAt: null, announced: false, lastOk: true }).type === 'alert', 'a logged-out platform is reported once the minute is up');
+check(logoutReminderAction({ loggedOut: true, downSince: 0, now: SERVICE_DOWN_GRACE_MS + SERVICE_DOWN_REPEAT_MS, lastSentAt: SERVICE_DOWN_GRACE_MS, announced: true, lastOk: true }).type === 'alert', 'a logged-out platform is reported again after five minutes');
+check(logoutReminderAction({ loggedOut: false, downSince: 0, now: 1, lastSentAt: 0, announced: true, lastOk: true }).type === 'recovered', 'a platform that logged back in is reported once');
+check(logoutReminderAction({ loggedOut: false, downSince: null, now: 1, lastSentAt: null, announced: false, lastOk: true }).type === 'idle', 'a logged-in platform stays quiet');
 
 (async () => {
   let calls = 0;

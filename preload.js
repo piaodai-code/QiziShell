@@ -130,6 +130,7 @@ contextBridge.exposeInMainWorld('qizi', {
   switchAgent: (agentId) => ipcRenderer.invoke('openclaw:session:switch', agentId),
   getPrivateChannel: (agentId) => ipcRenderer.invoke('openclaw:private-channel:get', agentId),
   setPrivateChannel: (payload) => ipcRenderer.invoke('openclaw:private-channel:set', payload),
+  setOpsRoute: (payload) => ipcRenderer.invoke('openclaw:ops-route:set', payload),
   listModels: () => ipcRenderer.invoke('openclaw:models:list'),
   getCurrentModel: () => ipcRenderer.invoke('openclaw:models:current'),
   getSessionInfo: () => ipcRenderer.invoke('openclaw:session:info'),

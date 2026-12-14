@@ -1,3 +1,4 @@
+const fs = require('node:fs');
 const path = require('node:path');
 const { localParts } = require('./message-time');
 
@@ -160,13 +161,51 @@ function createAutomationFeature({
   isMaintainingWindowSender,
   gatewayRequest,
   gatewayRetryable,
-  onAutomationAlert,
+  onCronFailure,
   openBesideMaintainer,
 }) {
   let win = null;
   let pollTimer = null;
   let failed = false;
   const boundsPath = () => path.join(app.getPath('userData'), 'automation-window-state.json');
+  const notifiedPath = () => path.join(app.getPath('userData'), 'automation-notified-failures.json');
+  const announcedFailures = new Set();
+  let announcedLoaded = false;
+
+  function loadAnnouncedFailures() {
+    if (announcedLoaded) return;
+    announcedLoaded = true;
+    try {
+      const saved = JSON.parse(fs.readFileSync(notifiedPath(), 'utf8'));
+      for (const key of Array.isArray(saved) ? saved : []) announcedFailures.add(String(key));
+    } catch { /* first run */ }
+  }
+
+  function saveAnnouncedFailures() {
+    const keys = [...announcedFailures].slice(-400);
+    try {
+      fs.mkdirSync(path.dirname(notifiedPath()), { recursive: true });
+      fs.writeFileSync(notifiedPath(), JSON.stringify(keys));
+    } catch { /* non-fatal */ }
+  }
+
+  function noteNewFailures(rows) {
+    loadAnnouncedFailures();
+    if (typeof onCronFailure !== 'function') return;
+    for (const row of rows) {
+      if (row.lastOk !== false) continue;
+      const key = `${row.id}:${row.lastRunAtMs}`;
+      if (announcedFailures.has(key)) continue;
+      announcedFailures.add(key);
+      saveAnnouncedFailures();
+      const lines = [`【Automation】${row.agentName} 的「${row.name}」运行失败。`];
+      if (row.lastError) lines.push(`原因：${row.lastError}`);
+      Promise.resolve(onCronFailure(lines.join('\n'))).catch(() => {
+        announcedFailures.delete(key);
+        saveAnnouncedFailures();
+      });
+    }
+  }
 
   function readBounds() {
     try {
@@ -215,7 +254,7 @@ function createAutomationFeature({
     }
     const rows = presentJobs(jobs, agents);
     failed = rows.some((row) => row.lastOk === false);
-    if (typeof onAutomationAlert === 'function') onAutomationAlert(failed);
+    noteNewFailures(rows);
     return { ok: true, jobs: rows, failed };
   }
 

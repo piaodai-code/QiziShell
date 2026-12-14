@@ -86,6 +86,7 @@ wss.on('connection', (socket, req) => {
       reply({ attached: true, ref_text: '@file:note.txt' });
     } else if (frame.method === 'prompt.submit') {
       assert(frame.params.text === 'ping\n@file:note.txt', 'prompt text');
+      assert(typeof frame.params.submission_id === 'string' && frame.params.submission_id, 'submission id');
       reply({ status: 'streaming' });
       socket.send(JSON.stringify({
         jsonrpc: '2.0',

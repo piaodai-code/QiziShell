@@ -8,12 +8,9 @@ const os = require('node:os');
 const path = require('node:path');
 const { WebSocketServer } = require('ws');
 const { GatewayWsClient } = require('../gateway-ws');
-const { HermesClient, historyToUiMessages } = require('../hermes-client');
 const { createPrivateChannelStore } = require('../private-channel');
 
 const PORT = Number(process.env.PHONE_PORT) || 8787;
-const HERMES_ID = 'maintainer';
-const HERMES_SESSION = 'hermes:maintainer';
 const ROOT = __dirname;
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
@@ -264,7 +261,6 @@ function subscriptionOf(body) {
 function titleForSession(sessionKey) {
   const agent = knownAgents.find((item) => item.sessionKey === sessionKey);
   if (agent?.name) return agent.name;
-  if (sessionKey === HERMES_SESSION) return 'Maintainer';
   const parts = String(sessionKey || '').split(':');
   if (parts[0] === 'agent' && parts[1]) return parts[1];
   return 'QiziShell';
@@ -313,7 +309,7 @@ async function watchAllAgents() {
   if (!client) return;
   try {
     const listed = await listAgents();
-    knownAgents = [...(listed.agents || []), maintainerAgent()];
+    knownAgents = listed.agents || [];
   } catch (err) {
     console.warn('[phone] watch agents failed:', err.message);
   }
@@ -415,152 +411,7 @@ if (client) {
 }
 
 function sessionKeyFor(agentId) {
-  if (agentId === HERMES_ID) return HERMES_SESSION;
   return channels.shellSessionKey(agentId || 'main', mainKey);
-}
-
-function maintainerAgent() {
-  return {
-    id: HERMES_ID,
-    name: 'Maintainer',
-    emoji: '🛠',
-    avatar: '',
-    sessionKey: HERMES_SESSION,
-  };
-}
-
-function hermesCredentials() {
-  const saved = readJson(path.join(userDataDir(config.settingsFile), 'hermes-login.json'));
-  if (!saved || typeof saved !== 'object') return null;
-  const url = typeof saved.url === 'string' ? saved.url.trim() : '';
-  if (!url) return null;
-  return {
-    url,
-    username: typeof saved.username === 'string' ? saved.username : '',
-    password: typeof saved.password === 'string' ? saved.password : '',
-  };
-}
-
-const hermes = new HermesClient();
-let hermesMessages = [];
-let hermesHistoryAt = 0;
-let hermesBusy = false;
-let hermesRunId = '';
-let hermesConnect = null;
-
-function rememberHermesHistory(messages) {
-  hermesMessages = (Array.isArray(messages) ? messages : []).slice(-80).map((message) => ({
-    who: message.who === 'me' ? 'me' : 'them',
-    text: message.text || '',
-    images: message.images || [],
-    files: message.files || [],
-    time: message.time || '',
-  }));
-  hermesHistoryAt = Date.now();
-}
-
-hermes.on('stream', (payload) => {
-  broadcast({
-    type: 'chat',
-    sessionKey: HERMES_SESSION,
-    runId: hermesRunId,
-    role: 'assistant',
-    state: 'delta',
-    text: payload?.text || '',
-    snapshot: true,
-  });
-});
-hermes.on('activity', (payload) => {
-  broadcast({
-    type: 'activity',
-    sessionKey: HERMES_SESSION,
-    text: payload?.text || '',
-  });
-});
-hermes.on('complete', (payload) => {
-  hermesBusy = false;
-  const text = String(payload?.text || '').trim();
-  if (text) {
-    const last = hermesMessages[hermesMessages.length - 1];
-    if (last?.who === 'them' && last.streaming) {
-      last.text = text;
-      last.streaming = false;
-    } else if (last?.who !== 'them' || last.text !== text) {
-      hermesMessages.push({ who: 'them', text, images: [], files: [], time: '' });
-    }
-  }
-  hermesHistoryAt = Date.now();
-  notifyPush(HERMES_SESSION, hermesRunId, text);
-  broadcast({
-    type: 'chat',
-    sessionKey: HERMES_SESSION,
-    runId: hermesRunId,
-    role: 'assistant',
-    state: 'final',
-    text,
-    snapshot: true,
-  });
-});
-hermes.on('turn-error', (payload) => {
-  hermesBusy = false;
-  const text = String(payload?.message || '维护没有完成');
-  hermesMessages.push({ who: 'them', text, images: [], files: [], time: '' });
-  hermesHistoryAt = Date.now();
-  notifyPush(HERMES_SESSION, hermesRunId, text);
-  broadcast({
-    type: 'chat',
-    sessionKey: HERMES_SESSION,
-    runId: hermesRunId,
-    role: 'assistant',
-    state: 'error',
-    text,
-    snapshot: true,
-  });
-});
-
-async function ensureHermes() {
-  if (hermes.connected) return;
-  if (hermesConnect) return hermesConnect;
-  const credentials = hermesCredentials();
-  if (!credentials) throw new Error('维护还没登录。先在电脑上的维护窗口登录。');
-  hermesConnect = hermes.connect(credentials)
-    .then((opened) => {
-      rememberHermesHistory(opened.messages);
-    })
-    .finally(() => {
-      hermesConnect = null;
-    });
-  return hermesConnect;
-}
-
-async function loadHermesHistory() {
-  await ensureHermes();
-  const stale = Date.now() - hermesHistoryAt > 3 * 60 * 1000;
-  const sessionId = hermes.storedSessionId || hermes.liveSessionId;
-  if (!hermesBusy && stale && sessionId) {
-    const opened = await hermes.rpc('session.resume', { session_id: sessionId }, 90000);
-    rememberHermesHistory(historyToUiMessages(opened?.messages));
-  }
-  return hermesMessages;
-}
-
-function hermesAttachments(items) {
-  const images = [];
-  const files = [];
-  for (const item of items || []) {
-    const dataUrl = String(item?.dataUrl || '');
-    if (!dataUrl.startsWith('data:')) continue;
-    const mimeType = String(item.mimeType || '').toLowerCase();
-    const isImage = item.kind === 'image' || mimeType.startsWith('image/');
-    const size = Buffer.byteLength((dataUrl.split(',')[1] || '').replace(/\s+/g, ''), 'base64');
-    if (size > MAX_ATTACHMENT_BYTES) throw new Error(`${item.name || '文件'} 超过 20MB`);
-    (isImage ? images : files).push({
-      name: item.name || (isImage ? '图片' : '文件'),
-      dataUrl,
-      mimeType,
-    });
-  }
-  return { images, files };
 }
 
 async function listAgents() {
@@ -646,30 +497,22 @@ async function handleApi(req, res, url) {
     return;
   }
   if (req.method === 'GET' && url.pathname === '/api/agents') {
-    const maintainer = maintainerAgent();
     try {
       await requireGateway();
       const listed = await listAgents();
-      const agents = [...(listed.agents || []).filter((agent) => agent.id !== HERMES_ID), maintainer];
-      knownAgents = agents;
-      sendJson(res, 200, { ok: true, agents, agentId: listed.agentId || 'main' });
+      knownAgents = listed.agents || [];
+      sendJson(res, 200, { ok: true, agents: knownAgents, agentId: listed.agentId || 'main' });
     } catch (err) {
       sendJson(res, 200, {
-        ok: true,
-        agents: [maintainer],
-        agentId: HERMES_ID,
-        warning: err.message || '网关没连上',
+        ok: false,
+        agents: [],
+        error: err.message || '网关没连上',
       });
     }
     return;
   }
   if (req.method === 'GET' && url.pathname === '/api/history') {
     const agentId = url.searchParams.get('agent') || 'main';
-    if (agentId === HERMES_ID) {
-      const messages = await loadHermesHistory();
-      sendJson(res, 200, { ok: true, sessionKey: HERMES_SESSION, messages });
-      return;
-    }
     await requireGateway();
     const sessionKey = sessionKeyFor(agentId);
     await watchSession(sessionKey);
@@ -687,27 +530,6 @@ async function handleApi(req, res, url) {
     const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
     if (!text && rawAttachments.length === 0) {
       sendJson(res, 400, { ok: false, error: '没有要发的内容' });
-      return;
-    }
-    if ((body.agentId || 'main') === HERMES_ID) {
-      const { images, files } = hermesAttachments(rawAttachments);
-      await ensureHermes();
-      hermesBusy = true;
-      hermesRunId = `hermes-${Date.now()}`;
-      hermesMessages.push({
-        who: 'me',
-        text,
-        images: images.map((item) => item.dataUrl),
-        files: files.map((item) => ({ name: item.name })),
-        time: '',
-      });
-      try {
-        await hermes.submit({ text, images, files });
-      } catch (err) {
-        hermesBusy = false;
-        throw err;
-      }
-      sendJson(res, 200, { ok: true });
       return;
     }
     await requireGateway();

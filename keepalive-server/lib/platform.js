@@ -138,8 +138,6 @@ class PlatformRuntime {
     this.scriptStamp = stamp;
     this.script = loadScript(file);
     if (this.script.state === 'ok') {
-      this.troubleRounds = 0;
-      this.troubleNotified = false;
       this.note(first ? '已读到保活脚本' : '保活脚本已更新，下一轮起生效');
     } else if (this.script.state === 'invalid') {
       this.note(`保活脚本有错误，本轮不执行：${this.script.error}`);
@@ -519,8 +517,8 @@ class PlatformRuntime {
 
   /**
    * A script that keeps failing while the session is not logged out usually
-   * means the page changed. The Maintainer is told once per streak so it can
-   * rework the script.
+   * means the page changed. The first notice goes out after three rounds.
+   * QiziShell keeps reminding until a round finishes logged in.
    */
   async trackTrouble(failed, detection) {
     if (detection?.status === 'logged_out') return;
@@ -536,7 +534,7 @@ class PlatformRuntime {
     }
   }
 
-  // ---- Maintainer notices ----
+  // ---- ops-agent notices ----
 
   noticeText(kind) {
     const api = `http://127.0.0.1:${this.ctx.store.listen.port}`;
@@ -548,9 +546,10 @@ class PlatformRuntime {
         `当前页面：${this.session?.url || '未知'}`,
         `保活窗口的 CDP 地址：http://127.0.0.1:${chrome.debugPort(this.config)}`,
         '登录前先占锁，登录完解锁。解锁后保活服务会自己检测并恢复保活。步骤见保活维护说明：',
-        `GET ${api}/api/agent-guide/maintainer`,
-        `POST ${api}/api/platforms/${this.id}/lock   {"owner":"maintainer"}`,
-        `POST ${api}/api/platforms/${this.id}/unlock {"owner":"maintainer"}`,
+        `GET ${api}/api/agent-guide/keepalive`,
+        `POST ${api}/api/platforms/${this.id}/lock   {"owner":"ops"}`,
+        `POST ${api}/api/platforms/${this.id}/unlock {"owner":"ops"}`,
+        '还没登录上之前，QiziShell 大约每 5 分钟会再发一次，直到这个平台重新登录。不要另写看门狗。',
       ].join('\n');
     }
     const last = this.lastKeepalive || {};
@@ -561,44 +560,28 @@ class PlatformRuntime {
     return [
       `【Chrome Keep-alive】${title}的保活脚本连续 ${this.troubleRounds} 轮没跑通，页面可能改版了。请对照现在的页面更新脚本。`,
       `最近一轮：${detail || '没有更多信息'}`,
-      `保活维护说明：GET ${api}/api/agent-guide/maintainer`,
+      `保活维护说明：GET ${api}/api/agent-guide/keepalive`,
+      '还没跑通之前，QiziShell 大约每 5 分钟会再发一次，直到有一轮结果是 ok 且已登录。不要另写看门狗。',
     ].join('\n');
   }
 
   /**
-   * When this machine has a local Hermes address, deliver here. Otherwise leave
-   * the notice pending so QiziShell can send it with the Maintainer it already
-   * has. A failed local delivery stays failed for that same fallback.
+   * Leave the notice pending. QiziShell sends it to the ops agent.
+   * This server does not open the Hermes dashboard.
    */
   async sendNotice(kind) {
     const text = this.noticeText(kind);
     this.notice = { kind, state: 'pending', at: Date.now(), error: '', text };
-    const notifier = this.ctx.notifier;
-    if (!notifier || !notifier.configured()) {
-      this.note(kind === 'logged_out'
-        ? '掉线消息待 QiziShell 用 Maintainer 的登录发出'
-        : '脚本异常消息待 QiziShell 用 Maintainer 的登录发出');
-      return;
-    }
-    try {
-      await notifier.send(text);
-      if (this.notice.kind !== kind) return;
-      this.notice = { ...this.notice, state: 'sent', error: '' };
-      this.note(kind === 'logged_out' ? '已通过本机 Hermes 发给 Maintainer' : '已通过本机 Hermes 发出脚本异常通知');
-    } catch (err) {
-      if (this.notice.kind !== kind) return;
-      const message = String(err.message || err).split('\n')[0];
-      const state = err.code === 'not_configured' ? 'not_configured' : 'failed';
-      this.notice = { ...this.notice, state, error: message };
-      this.note(`没从本机 Hermes 发出：${message}`);
-    }
+    this.note(kind === 'logged_out'
+      ? '掉线消息待 QiziShell 发给运维 agent'
+      : '脚本异常消息待 QiziShell 发给运维 agent');
   }
 
   ackNotice(at) {
     if (!this.notice?.kind || Number(at) !== this.notice.at) return { acked: false };
     if (this.notice.state !== 'sent') {
       this.notice = { ...this.notice, state: 'sent', error: '' };
-      this.note(this.notice.kind === 'logged_out' ? '已通过 Maintainer 发出重新登录通知' : '已通过 Maintainer 发出脚本异常通知');
+      this.note(this.notice.kind === 'logged_out' ? '已发给运维 agent' : '已把脚本异常发给运维 agent');
       this.ctx.changed();
     }
     return { acked: true };
@@ -713,6 +696,7 @@ class PlatformRuntime {
         session: this.session,
         awaiting_login: this.awaitingLogin,
         script: { state: this.script.state, error: this.script.error },
+        trouble: { rounds: this.troubleRounds, open: this.troubleNotified },
         lock: this.lockInfo,
         last_heartbeat_at: this.lastHeartbeatAt,
         last_keepalive: this.lastKeepalive,

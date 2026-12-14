@@ -7,7 +7,9 @@
   <link rel="stylesheet" href="keepalive.css">
 </head>
 <body>
+  <div class="tab-join" aria-hidden="true"></div>
   <div class="pane">
+  <div class="pane-scroll">
   <header class="ka-top">
     <form class="ka-server" id="ka-server-form">
       <label for="ka-server-url">保活服务</label>
@@ -37,13 +39,14 @@
   <main class="ka-main">
     <section id="ka-platforms" aria-live="polite"></section>
   </main>
+  </div>
 
   <footer class="ka-docs" id="ka-docs">
     <p class="ka-docs-hint">下载这些文件，交给相应agent，让agent按照说明执行</p>
     <div class="ka-docs-row">
       <button type="button" class="ka-btn" data-doc="program">服务端程序</button>
       <button type="button" class="ka-btn" data-doc="install">服务端安装</button>
-      <button type="button" class="ka-btn" data-doc="maintainer">保活维护</button>
+      <button type="button" class="ka-btn" data-doc="keepalive">保活维护</button>
       <button type="button" class="ka-btn" data-doc="publish">日常发布</button>
     </div>
   </footer>

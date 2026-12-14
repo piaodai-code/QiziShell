@@ -1,5 +1,6 @@
 const http = require('http');
 const https = require('https');
+const { randomUUID } = require('crypto');
 const { EventEmitter } = require('events');
 const WebSocket = require('ws');
 const { rejectUnauthorizedForUrl } = require('./tls-policy');
@@ -502,6 +503,7 @@ class HermesClient extends EventEmitter {
     return this.rpc('prompt.submit', {
       session_id: this.liveSessionId,
       text: body,
+      submission_id: randomUUID(),
       ...(queued ? { queued: true } : {}),
     }, RPC_TIMEOUT_MS);
   }

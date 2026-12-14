@@ -1,17 +1,21 @@
 #!/usr/bin/env node
 'use strict';
 
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawn } = require('child_process');
 const { Store } = require('./lib/store');
 const { Notifier } = require('./lib/notifier');
 const { Hub } = require('./lib/hub');
 const { createApi } = require('./lib/api');
 const { installLauncher } = require('./lib/launcher');
 
-const USAGE = `Usage: node server.js [--port 18990] [--host 0.0.0.0] [--data-dir ~/.qizi-keepalive]
+const USAGE = `Usage: node server.js [--port 18990] [--host 0.0.0.0] [--data-dir ~/.qizi-keepalive] [--foreground]
 
 Keeps sandboxed Chrome sessions alive and serves their state to QiziShell.
+A normal start leaves the caller's process group, so closing that terminal
+or restarting Hermes does not stop it. --foreground stays in this terminal.
 Chrome keeps running when this process stops; the next start picks it up again.`;
 
 function parseArgs(argv) {
@@ -24,6 +28,10 @@ function parseArgs(argv) {
     }
     if (arg === '--no-launcher') {
       options.noLauncher = true;
+      continue;
+    }
+    if (arg === '--foreground') {
+      options.foreground = true;
       continue;
     }
     const name = { '--port': 'port', '--host': 'host', '--data-dir': 'dataDir' }[arg];
@@ -39,6 +47,32 @@ function parseArgs(argv) {
 
 const options = parseArgs(process.argv.slice(2));
 const dataDir = options.dataDir || process.env.QIZI_KEEPALIVE_DIR || path.join(os.homedir(), '.qizi-keepalive');
+
+function staysInThisProcess() {
+  return options.foreground
+    || options.noLauncher
+    || process.env.QIZI_KEEPALIVE_NO_LAUNCHER === '1'
+    || process.env.QIZI_KEEPALIVE_DETACHED === '1';
+}
+
+// Hermes starts commands inside its own process group and signals that group
+// on gateway restart. Leave the group before listening, so that restart does
+// not stop the keep-alive server. The short-lived parent exits immediately.
+if (!staysInThisProcess()) {
+  fs.mkdirSync(dataDir, { recursive: true });
+  const logPath = path.join(dataDir, 'keepalive.log');
+  const logFd = fs.openSync(logPath, 'a');
+  const child = spawn(process.execPath, process.argv.slice(1), {
+    cwd: process.cwd(),
+    detached: true,
+    stdio: ['ignore', logFd, logFd],
+    env: { ...process.env, QIZI_KEEPALIVE_DETACHED: '1' },
+  });
+  child.unref();
+  fs.closeSync(logFd);
+  process.exit(0);
+}
+
 const store = new Store(dataDir, { host: options.host, port: options.port });
 
 function log(text) {

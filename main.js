@@ -32,6 +32,7 @@ const {
   normalizeDmScope,
   dmScopeRank,
 } = require('./private-channel');
+const { normalizeOpsAgentId, normalizeOpsChannel, opsDelivery } = require('./ops-route');
 const { createMessageArchiveStore } = require('./message-archive');
 
 function isSafeExternalHttpUrl(url) {
@@ -88,18 +89,7 @@ const { file: tmpFile } = require('tmp-promise');
 
 let mainWindow = null;
 let maintainingWindow = null;
-let maintainerSideKind = '';
-let maintainerSideWidth = 0;
-let maintainerSideApplying = false;
-const AUTOMATION_SIDE_WIDTH = 640;
-const TOKEN_SIDE_WIDTH = 640;
-// Narrowed to three quarters of the previous 598px panel.
-const KEEPALIVE_SIDE_WIDTH = 449;
-const maintainerSideWidths = {
-  keepalive: KEEPALIVE_SIDE_WIDTH,
-  automation: AUTOMATION_SIDE_WIDTH,
-  token: TOKEN_SIDE_WIDTH,
-};
+let monitoringTab = 'keepalive';
 const maintainerSideViews = {};
 let maintainingSession = null;
 
@@ -318,26 +308,10 @@ const keepaliveFeature = createKeepaliveFeature({
       return '';
     }
   },
-  relayToMaintainer: async (text) => {
-    const session = getMaintainingSession();
-    await session.ensureConnected();
-    if (!session.client.connected) {
-      throw new Error(session.error || 'Maintainer 还没登录');
-    }
-    await session.send({ text });
-  },
-  onKeepaliveAlert: (failed) => {
-    composerAlerts.keepalive = failed === true;
-    publishComposerAlerts();
-  },
+  relayToMaintainer: (text) => sendOpsNotice(text),
   getMaintainingWindow: () => (maintainingWindow && !maintainingWindow.isDestroyed() ? maintainingWindow : null),
-  openBesideMaintainer: (kind) => toggleMaintainerSide(kind),
+  openBesideMaintainer: (kind) => selectMonitoringTab(kind),
 });
-const composerAlerts = { keepalive: false, automation: false };
-function publishComposerAlerts() {
-  if (!maintainingWindow || maintainingWindow.isDestroyed()) return;
-  safeSendTo(maintainingWindow.webContents, 'maintaining:alerts', { ...composerAlerts });
-}
 const automationFeature = createAutomationFeature({
   app,
   BrowserWindow,
@@ -365,11 +339,8 @@ const automationFeature = createAutomationFeature({
       readyState: client.ws?.readyState,
     });
   },
-  onAutomationAlert: (failed) => {
-    composerAlerts.automation = failed === true;
-    publishComposerAlerts();
-  },
-  openBesideMaintainer: (kind) => toggleMaintainerSide(kind),
+  onCronFailure: (text) => sendOpsNotice(text),
+  openBesideMaintainer: (kind) => selectMonitoringTab(kind),
 });
 const tokenFeature = createTokenFeature({
   ipcMain,
@@ -392,7 +363,7 @@ const tokenFeature = createTokenFeature({
     });
   },
   isMaintainingWindowSender: (event) => Boolean(getAuthorizedMaintainingWindow(event)),
-  openBesideMaintainer: (kind) => toggleMaintainerSide(kind),
+  openBesideMaintainer: (kind) => selectMonitoringTab(kind),
 });
 let tray = null;
 let trayMenu = null;
@@ -2934,7 +2905,7 @@ function onTrayMenuAction(fn) {
 function buildTrayMenu() {
   return Menu.buildFromTemplate([
     { label: 'Settings', icon: trayMenuIcon('gear.png'), click: onTrayMenuAction(() => openSettings()) },
-    { label: 'Maintianer', icon: trayMenuIcon('tools-wrench.png'), click: onTrayMenuAction(() => openMaintainingWindow()) },
+    { label: 'Monitoring', icon: trayMenuIcon('tools-wrench.png'), click: onTrayMenuAction(() => openMaintainingWindow()) },
     { label: 'Openclaw Control', icon: trayMenuIcon('openclaw-control.png'), click: onTrayMenuAction(() => openOpenClawControl()) },
     { label: 'Update', icon: trayMenuIcon('update-menu.png'), click: onTrayMenuAction(() => openUpdate()) },
     { label: 'About QiziShell', icon: trayMenuIcon('about-menu.png'), click: onTrayMenuAction(() => openAbout()) },
@@ -4272,6 +4243,10 @@ ipcMain.handle('openclaw:private-channel:set', (event, payload) => {
   privateChannelSetTail = run.then(() => {}, () => {});
   return run;
 });
+ipcMain.handle('openclaw:ops-route:set', (event, payload) => {
+  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
+  return setOpsRoute(payload || {});
+});
 ipcMain.handle('openclaw:session:switch', (event, agentId) => {
   if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
   return switchToAgent(agentId);
@@ -4972,10 +4947,14 @@ ipcMain.handle('openclaw:btw:send', async (event, { message, images, files }) =>
   }
 });
 
-const MAINTAINING_MIN_WIDTH = 440;
-const MAINTAINING_MIN_HEIGHT = 502;
-const MAINTAINING_DEFAULT_WIDTH = 480;
-const MAINTAINING_DEFAULT_HEIGHT = 760;
+const MONITORING_SHEET_WIDTH = 540;
+const MONITORING_SHEET_GUTTER = 18;
+const MAINTAINING_MIN_WIDTH = MONITORING_SHEET_WIDTH + MONITORING_SHEET_GUTTER * 2;
+const MAINTAINING_MIN_HEIGHT = 560;
+const MAINTAINING_DEFAULT_WIDTH = MAINTAINING_MIN_WIDTH;
+const MAINTAINING_DEFAULT_HEIGHT = 820;
+const MONITORING_CHROME = 78;
+const MONITORING_TABS = ['keepalive', 'automation', 'token'];
 
 function maintainingStatePath() {
   return path.join(app.getPath('userData'), 'maintaining-window-state.json');
@@ -5027,7 +5006,9 @@ function loadMaintainingWindowState() {
   };
   try {
     const saved = JSON.parse(fs.readFileSync(maintainingStatePath(), 'utf8'));
-    const width = Math.max(MAINTAINING_MIN_WIDTH, Math.min(2400, Number(saved.width) || fallback.width));
+    let width = Math.max(MAINTAINING_MIN_WIDTH, Math.min(2400, Number(saved.width) || fallback.width));
+    // Drop earlier forced widths so the window fits the sheet and the new gutter.
+    if (width === 612 || width === 760 || width === 1120) width = MAINTAINING_DEFAULT_WIDTH;
     const height = Math.max(MAINTAINING_MIN_HEIGHT, Math.min(1600, Number(saved.height) || fallback.height));
     const x = Number(saved.x);
     const y = Number(saved.y);
@@ -5050,55 +5031,24 @@ function saveMaintainingWindowState() {
   if (!maintainingWindow || maintainingWindow.isDestroyed()) return;
   try {
     const bounds = maintainingWindow.getBounds();
-    const width = maintainerSideKind
-      ? Math.max(MAINTAINING_MIN_WIDTH, bounds.width - maintainerSideWidth)
-      : bounds.width;
     fs.writeFileSync(maintainingStatePath(), JSON.stringify({
       x: bounds.x,
       y: bounds.y,
-      width,
+      width: bounds.width,
       height: bounds.height,
-      sideWidths: maintainerSideWidths,
+      tab: monitoringTab,
     }));
   } catch {
     // non-fatal
   }
 }
 
-const SIDE_MIN_CHAT = 440;
-const SIDE_MIN_PANEL = {
-  keepalive: KEEPALIVE_SIDE_WIDTH,
-  automation: AUTOMATION_SIDE_WIDTH,
-  token: TOKEN_SIDE_WIDTH,
-};
-const SIDE_FIXED_WIDTH = {
-  keepalive: KEEPALIVE_SIDE_WIDTH,
-  automation: AUTOMATION_SIDE_WIDTH,
-  token: TOKEN_SIDE_WIDTH,
-};
-
-function sideFixedWidth(kind) {
-  return SIDE_FIXED_WIDTH[kind] || 0;
-}
-let maintainerChatWidth = 0;
-
-function sideMinPanel(kind) {
-  return SIDE_MIN_PANEL[kind] || SIDE_MIN_PANEL.keepalive;
+function monitoringContentSize() {
+  const [width, height] = maintainingWindow.getContentSize();
+  return { width, height };
 }
 
-function maintainerSideState() {
-  return {
-    open: Boolean(maintainerSideKind),
-    kind: maintainerSideKind,
-    width: maintainerSideKind ? maintainerSideWidth : 0,
-  };
-}
-
-function publishMaintainerSide() {
-  pushMaintaining('maintaining:side', maintainerSideState());
-}
-
-function ensureMaintainerSideView(kind) {
+function ensureMonitoringView(kind) {
   if (maintainerSideViews[kind]) return maintainerSideViews[kind];
   const page = kind === 'keepalive'
     ? ['keepalive.html', 'keepalive-preload.js', '#f2f2f2']
@@ -5116,75 +5066,27 @@ function ensureMaintainerSideView(kind) {
     },
   });
   view.setBackgroundColor(background);
+  bindInAppLinkPolicy(view.webContents);
   if (kind === 'keepalive') keepaliveFeature.attach(view.webContents);
   else if (kind === 'automation') automationFeature.attach(view.webContents);
   else tokenFeature.attach(view.webContents);
+  view.webContents.on('did-finish-load', () => {
+    if (monitoringTab === kind) applyMonitoringJoin();
+  });
   view.webContents.loadFile(path.join(__dirname, file));
   maintainerSideViews[kind] = view;
   return view;
 }
 
-function maintainerContentSize() {
-  const [width, height] = maintainingWindow.getContentSize();
-  return { width, height };
-}
-
-function detachMaintainerSideViews() {
-  const { width, height } = maintainerContentSize();
-  for (const view of Object.values(maintainerSideViews)) {
-    try {
-      view.setBounds({
-        x: Math.max(0, width - 1),
-        y: Math.max(0, height - 1),
-        width: 1,
-        height: 1,
-      });
-      view.setVisible(false);
-    } catch { /* gone */ }
-    try { maintainingWindow.contentView.removeChildView(view); } catch { /* not attached */ }
-  }
-}
-
-function layoutMaintainerSide({ fromSplit = false } = {}) {
-  if (!maintainingWindow || maintainingWindow.isDestroyed() || maintainerSideApplying) return;
-  const { width, height } = maintainerContentSize();
-  if (!maintainerSideKind) {
-    detachMaintainerSideViews();
-    maintainerSideWidth = 0;
-    maintainerChatWidth = 0;
-    const [minW, minH] = maintainingWindow.getMinimumSize();
-    if (minW !== MAINTAINING_MIN_WIDTH || minH !== MAINTAINING_MIN_HEIGHT) {
-      maintainerSideApplying = true;
-      try { maintainingWindow.setMinimumSize(MAINTAINING_MIN_WIDTH, MAINTAINING_MIN_HEIGHT); }
-      finally { maintainerSideApplying = false; }
-    }
-    publishMaintainerSide();
-    return;
-  }
+function layoutMonitoring() {
+  if (!maintainingWindow || maintainingWindow.isDestroyed()) return;
+  const { width, height } = monitoringContentSize();
   if (width < 50 || height < 50) return;
-  const minPanel = sideMinPanel(maintainerSideKind);
-  const fixed = sideFixedWidth(maintainerSideKind);
-  if (fixed) {
-    maintainerSideWidth = fixed;
-    maintainerChatWidth = Math.max(SIDE_MIN_CHAT, width - maintainerSideWidth);
-  } else if (!fromSplit) {
-    if (!maintainerChatWidth) maintainerChatWidth = Math.max(SIDE_MIN_CHAT, width - maintainerSideWidth);
-    let panel = width - maintainerChatWidth;
-    if (panel < minPanel) {
-      maintainerChatWidth = Math.max(SIDE_MIN_CHAT, width - minPanel);
-      panel = Math.max(minPanel, width - maintainerChatWidth);
-    }
-    maintainerSideWidth = panel;
-  }
-  const maxSide = Math.max(0, width - SIDE_MIN_CHAT);
-  maintainerSideWidth = Math.min(Math.round(maintainerSideWidth), maxSide);
-  maintainerChatWidth = Math.max(SIDE_MIN_CHAT, width - maintainerSideWidth);
-  maintainerChatWidth = Math.round(maintainerChatWidth);
-  if (!fixed) maintainerSideWidths[maintainerSideKind] = maintainerSideWidth;
-  const titlebar = 38;
-  const view = ensureMaintainerSideView(maintainerSideKind);
-  for (const [kind, other] of Object.entries(maintainerSideViews)) {
-    if (kind === maintainerSideKind) continue;
+  const kind = MONITORING_TABS.includes(monitoringTab) ? monitoringTab : 'keepalive';
+  monitoringTab = kind;
+  const view = ensureMonitoringView(kind);
+  for (const [name, other] of Object.entries(maintainerSideViews)) {
+    if (name === kind) continue;
     try { other.setVisible(false); } catch { /* gone */ }
     try { maintainingWindow.contentView.removeChildView(other); } catch { /* not attached */ }
   }
@@ -5192,94 +5094,136 @@ function layoutMaintainerSide({ fromSplit = false } = {}) {
   if (!children.includes(view)) maintainingWindow.contentView.addChildView(view);
   view.setVisible(true);
   view.setBounds({
-    x: Math.max(0, width - maintainerSideWidth),
-    y: titlebar,
-    width: Math.max(0, maintainerSideWidth),
-    height: Math.max(0, height - titlebar),
+    x: 0,
+    y: MONITORING_CHROME - 1,
+    width: Math.max(0, width),
+    height: Math.max(0, height - MONITORING_CHROME + 1),
   });
-  publishMaintainerSide();
+  applyMonitoringJoin();
 }
 
-function placeMaintainerWidth(nextWidth) {
-  const bounds = maintainingWindow.getBounds();
-  const display = screen.getDisplayMatching(bounds);
-  const area = display.workArea;
-  const width = Math.round(Math.min(Math.max(nextWidth, SIDE_MIN_CHAT + sideMinPanel(maintainerSideKind)), area.width));
-  let x = Math.round(bounds.x);
-  if (x + width > area.x + area.width) x = Math.round(area.x + area.width - width);
-  if (x < area.x) x = Math.round(area.x);
-  maintainingWindow.setBounds({ x, y: bounds.y, width, height: bounds.height });
+let monitoringJoin = { x: 78, width: 102 };
+
+function applyMonitoringJoin() {
+  const view = maintainerSideViews[monitoringTab];
+  if (!view?.webContents || view.webContents.isDestroyed()) return;
+  const x = Math.round(Number(monitoringJoin.x));
+  const width = Math.round(Number(monitoringJoin.width));
+  if (!Number.isFinite(x) || !Number.isFinite(width) || width <= 0) return;
+  view.webContents.send('monitoring:join-style', { x, width });
 }
 
-function resizeMaintainerToChat(chatContentWidth) {
-  const frame = maintainingWindow.getBounds();
-  const { width: contentW } = maintainerContentSize();
-  const inset = Math.max(0, frame.width - contentW);
-  const width = Math.max(MAINTAINING_MIN_WIDTH, Math.round(chatContentWidth)) + inset;
-  maintainingWindow.setBounds({ x: frame.x, y: frame.y, width, height: frame.height }, false);
-}
-
-function toggleMaintainerSide(kind) {
-  if (!maintainingWindow || maintainingWindow.isDestroyed()) return { ok: false, error: 'Maintainer 没开' };
-  const bounds = maintainingWindow.getBounds();
-  if (maintainerSideKind === kind) {
-    const { width: contentW } = maintainerContentSize();
-    const chatWidth = Math.max(MAINTAINING_MIN_WIDTH, contentW - maintainerSideWidth);
-    maintainerSideKind = '';
-    maintainerSideApplying = true;
-    try {
-      detachMaintainerSideViews();
-      maintainingWindow.setMinimumSize(MAINTAINING_MIN_WIDTH, MAINTAINING_MIN_HEIGHT);
-    } finally {
-      maintainerSideApplying = false;
-    }
-    publishMaintainerSide();
-    setImmediate(() => {
-      if (!maintainingWindow || maintainingWindow.isDestroyed() || maintainerSideKind) return;
-      resizeMaintainerToChat(chatWidth);
-      layoutMaintainerSide();
-      maintainingWindow.webContents.invalidate();
-      saveMaintainingWindowState();
-    });
-    return { ok: true, ...maintainerSideState() };
+function selectMonitoringTab(kind) {
+  const next = MONITORING_TABS.includes(kind) ? kind : 'keepalive';
+  if (!maintainingWindow || maintainingWindow.isDestroyed()) {
+    monitoringTab = next;
+    openMaintainingWindow();
+    return { ok: true, tab: next };
   }
-  const chatWidth = maintainerSideKind
-    ? Math.max(SIDE_MIN_CHAT, bounds.width - maintainerSideWidth)
-    : bounds.width;
-  maintainerChatWidth = chatWidth;
-  maintainerSideKind = kind;
-  maintainerSideWidth = sideFixedWidth(kind) || Math.max(sideMinPanel(kind), maintainerSideWidths[kind] || sideMinPanel(kind));
-  const minWindow = SIDE_MIN_CHAT + sideMinPanel(kind);
-  maintainerSideApplying = true;
-  try { maintainingWindow.setMinimumSize(minWindow, MAINTAINING_MIN_HEIGHT); }
-  finally { maintainerSideApplying = false; }
-  placeMaintainerWidth(chatWidth + maintainerSideWidth);
-  layoutMaintainerSide();
+  monitoringTab = next;
+  layoutMonitoring();
+  pushMaintaining('monitoring:tab', { tab: next });
+  presentWindow(maintainingWindow, { dock: true });
   saveMaintainingWindowState();
-  return { ok: true, ...maintainerSideState() };
+  return { ok: true, tab: next };
 }
 
-function setMaintainerChatWidth(next) {
-  const fixed = sideFixedWidth(maintainerSideKind);
-  if (!fixed || !maintainingWindow || maintainingWindow.isDestroyed()) return;
-  const chat = Number(next);
-  if (!Number.isFinite(chat)) return;
-  maintainerSideWidth = fixed;
-  maintainerChatWidth = Math.max(SIDE_MIN_CHAT, Math.round(chat));
-  placeMaintainerWidth(maintainerChatWidth + maintainerSideWidth);
-  layoutMaintainerSide({ fromSplit: true });
+let opsSendChain = Promise.resolve();
+
+async function deliverOpsNotice(text) {
+  const body = String(text || '').trim();
+  if (!body) return;
+  const client = ensureGateway();
+  await client.waitForConnect();
+  const shell = loadShellSettings();
+  const delivery = opsDelivery({
+    agentId: shell.opsAgentId,
+    channel: shell.opsChannel,
+    mainKey: SHELL_SESSION_MAIN_KEY,
+  });
+  const fields = { deliver: delivery.deliver };
+  if (delivery.deliver) {
+    fields.originatingChannel = delivery.originatingChannel;
+    fields.originatingTo = delivery.originatingTo;
+    fields.originatingAccountId = delivery.originatingAccountId;
+  }
+  await client.request('chat.send', {
+    sessionKey: delivery.sessionKey,
+    message: body,
+    idempotencyKey: `qizi-ops-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    ...fields,
+  });
 }
 
-function setMaintainerSideWidth(next) {
-  if (!maintainerSideKind || sideFixedWidth(maintainerSideKind) || !maintainingWindow || maintainingWindow.isDestroyed()) return;
-  const { width } = maintainerContentSize();
-  const wanted = Number(next);
-  if (!Number.isFinite(wanted)) return;
-  const minPanel = sideMinPanel(maintainerSideKind);
-  const room = Math.max(minPanel, width - SIDE_MIN_CHAT);
-  maintainerSideWidth = Math.round(Math.min(Math.max(minPanel, wanted), room));
-  maintainerChatWidth = Math.round(Math.max(SIDE_MIN_CHAT, width - maintainerSideWidth));
-  layoutMaintainerSide({ fromSplit: true });
+function sendOpsNotice(text) {
+  const run = opsSendChain.then(() => deliverOpsNotice(text));
+  opsSendChain = run.catch(() => {});
+  return run;
+}
+
+async function setOpsRoute(payload) {
+  const agentId = normalizeOpsAgentId(payload?.agentId);
+  const channelId = String(payload?.channelId || 'mac').trim() || 'mac';
+  if (channelId === 'mac') {
+    saveShellSettings({ opsAgentId: agentId, opsChannel: null });
+    return { ok: true, agentId, channelId: 'mac', mode: 'webchat' };
+  }
+  const client = ensureGateway();
+  await client.waitForConnect();
+  const source = await loadPrivateChannelSource(client, { allowStale: true });
+  const catalog = buildPrivateChannelCatalog({
+    agentId,
+    defaultAgentId: source.defaultAgentId,
+    mainKey: source.mainKey,
+    dmScope: source.dmScope,
+    channelStatus: source.channelStatus,
+    bindings: source.bindings,
+    sessions: source.sessions,
+    savedChoice: null,
+  });
+  const option = catalog.options.find((item) => item.id === channelId);
+  if (!option || option.selectable !== true || option.mode !== 'channel') {
+    return { ok: false, error: '这个通道现在不能用' };
+  }
+  if (dmScopeRank(normalizeDmScope(source.dmScope)) < dmScopeRank(normalizeDmScope(option.dmScope))) {
+    if (!source.hash) return { ok: false, error: '网关配置暂时不能改，请稍后再试' };
+    await ensurePrivateChannelDmScope(client, option.dmScope, source.hash);
+  }
+  saveShellSettings({
+    opsAgentId: agentId,
+    opsChannel: {
+      mode: 'channel',
+      id: option.id,
+      channel: option.channel,
+      accountId: option.accountId,
+      peerId: option.peerId,
+      originatingTo: option.originatingTo,
+      sessionKey: option.sessionKey,
+      dmScope: option.dmScope,
+    },
+  });
+  return { ok: true, agentId, channelId: option.id, mode: 'channel', label: option.label };
+}
+
+function bindInAppLinkPolicy(webContents) {
+  webContents.setWindowOpenHandler(({ url }) => {
+    if (openLinksExternally && isSafeExternalHttpUrl(url)) openExternal(url);
+    return { action: 'deny' };
+  });
+  webContents.on('will-navigate', (event, url) => {
+    const currentUrl = webContents.getURL();
+    if (!url || url === currentUrl) return;
+    try {
+      const target = new URL(url);
+      const current = new URL(currentUrl);
+      if (target.href === current.href) return;
+    } catch {
+      event.preventDefault();
+      return;
+    }
+    event.preventDefault();
+    if (openLinksExternally && isSafeExternalHttpUrl(url)) openExternal(url);
+  });
 }
 
 function openMaintainingWindow() {
@@ -5293,13 +5237,13 @@ function openMaintainingWindow() {
     height: state.height,
     minWidth: MAINTAINING_MIN_WIDTH,
     minHeight: MAINTAINING_MIN_HEIGHT,
-    title: 'Maintaining',
+    title: 'Monitoring',
     show: false,
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 12, y: 12 },
     backgroundColor: '#F2F2F2',
     webPreferences: {
-      preload: path.join(__dirname, 'maintaining-preload.js'),
+      preload: path.join(__dirname, 'monitoring-preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
       devTools: Boolean(process.env.QIZI_DEVTOOLS_PORT),
@@ -5311,10 +5255,10 @@ function openMaintainingWindow() {
   }
   maintainingWindow = new BrowserWindow(options);
   maintainingWindow.setMenu(null);
+  bindInAppLinkPolicy(maintainingWindow.webContents);
   maintainingWindow.contentView.setBackgroundColor('#00000000');
   maintainingWindow.on('resize', () => {
-    if (maintainerSideApplying) return;
-    layoutMaintainerSide();
+    layoutMonitoring();
     saveMaintainingWindowState();
   });
   maintainingWindow.on('move', saveMaintainingWindowState);
@@ -5329,26 +5273,31 @@ function openMaintainingWindow() {
   });
   maintainingWindow.on('show', () => {
     syncDockVisibility();
-    layoutMaintainerSide();
+    layoutMonitoring();
   });
   maintainingWindow.once('ready-to-show', () => {
     presentWindow(maintainingWindow, { dock: true });
-    publishComposerAlerts();
+    layoutMonitoring();
+    pushMaintaining('monitoring:tab', { tab: monitoringTab });
   });
   maintainingWindow.on('closed', () => {
     maintainingWindow = null;
   });
-  maintainingWindow.loadFile(path.join(__dirname, 'maintaining.html'));
+  maintainingWindow.loadFile(path.join(__dirname, 'monitoring.html'));
 }
 
-ipcMain.on('maintaining:side-width', (event, width) => {
-  if (!getAuthorizedMaintainingWindow(event)) return;
-  setMaintainerSideWidth(width);
+ipcMain.handle('monitoring:tab', (event, tab) => {
+  if (!getAuthorizedMaintainingWindow(event)) return { ok: false, error: 'Forbidden' };
+  return selectMonitoringTab(tab);
 });
 
-ipcMain.on('maintaining:chat-width', (event, width) => {
+ipcMain.on('monitoring:join', (event, payload) => {
   if (!getAuthorizedMaintainingWindow(event)) return;
-  setMaintainerChatWidth(width);
+  const x = Number(payload?.x);
+  const width = Number(payload?.width);
+  if (!Number.isFinite(x) || !Number.isFinite(width)) return;
+  monitoringJoin = { x, width };
+  applyMonitoringJoin();
 });
 
 ipcMain.handle('hermes:open', (event) => {

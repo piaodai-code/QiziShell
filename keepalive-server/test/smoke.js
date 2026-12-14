@@ -85,12 +85,13 @@ async function checkRuntimeRules() {
     check(!runtime.notice?.text, 'two failed rounds stay quiet; a logged-out round does not count');
     runtime.trackTrouble(false, { status: 'unknown' });
     check(runtime.notice?.state === 'pending' && /连续 3 轮没跑通/.test(runtime.notice.text) && /第 2 步 click text=数据中心 失败/.test(runtime.notice.text),
-      'the third failed round prepares a notice for the Maintainer', runtime.notice);
+      'the third failed round prepares a notice for the ops agent', runtime.notice);
     const noticeText = runtime.notice.text;
     runtime.trackTrouble(true, { status: 'unknown' });
-    check(runtime.notice.text === noticeText, 'the same streak is reported once');
+    check(runtime.notice.text === noticeText, 'the same streak is reported once by the server');
+    check(runtime.snapshot().status.trouble.open === true, 'an open script streak stays visible so QiziShell can keep reminding');
     runtime.trackTrouble(false, { status: 'alive' });
-    check(runtime.troubleRounds === 0, 'a clean round ends the streak');
+    check(runtime.troubleRounds === 0 && runtime.snapshot().status.trouble.open === false, 'a clean round ends the streak');
 
     console.log('shell heartbeat ignores a control-port miss');
     const chromeApi = require('../lib/chrome');
@@ -189,7 +190,7 @@ async function checkNotifyChannel() {
       cdp_port: await freePort(),
     }), { store, notifier, log, changed: () => {} });
     await runtime.sendNotice('logged_out');
-    check(runtime.notice.state === 'sent' && hermes.prompts.length === 3, 'a logout notice is sent through local Hermes', runtime.notice);
+    check(runtime.notice.state === 'pending' && hermes.prompts.length === 2, 'a logout notice waits for QiziShell instead of Hermes', runtime.notice);
   } finally {
     hermes.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -347,7 +348,7 @@ async function main() {
     res = await api('POST', '/api/platforms/fake_01/keepalive');
     check(res.body.keepalive?.detection?.reason === 'api_auth_failed', 'an auth error code during the round means logged out', res.body.keepalive);
     const pending = (await status()).notice;
-    check(pending.state === 'pending' && /假视频号（fake_01）掉线，请去重新登录/.test(pending.text), 'the logout is waiting for QiziShell to tell the Maintainer', pending);
+    check(pending.state === 'pending' && /假视频号（fake_01）掉线，请去重新登录/.test(pending.text), 'the logout is waiting for QiziShell to tell the ops agent', pending);
     check(hermes.prompts.length === 0, 'the keep-alive server does not sign in to Hermes itself');
     check((await status()).awaiting_login === true, 'the platform waits for login');
     res = await api('POST', '/api/platforms/fake_01/ack', { at: pending.at });

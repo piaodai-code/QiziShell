@@ -154,7 +154,7 @@
   }
 
   function authorLabel(message) {
-    return message?.who === 'me' ? '我' : 'Maintaining';
+    return message?.who === 'me' ? '我' : 'Monitoring';
   }
 
   function extractMarkedBlock(body, startMarker, endMarker) {
@@ -613,7 +613,7 @@
         await addImages([{ dataUrl, name: file.name || 'image.png' }]);
         return 'image';
       } catch (err) {
-        console.error('[maintaining] could not read dropped image', err);
+        console.error('[monitoring] could not read dropped image', err);
         return 'skip';
       }
     }
@@ -628,7 +628,7 @@
       }]);
       return 'file';
     } catch (err) {
-      console.error('[maintaining] could not read dropped file', err);
+      console.error('[monitoring] could not read dropped file', err);
       return 'skip';
     }
   }

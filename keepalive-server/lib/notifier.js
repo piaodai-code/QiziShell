@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 
-// A re-login can take the Maintainer a while. The socket stays open until the
+// A re-login can take the ops agent a while. The socket stays open until the
 // turn ends so the turn is not cut short by our disconnect.
 const HOLD_SOCKET_MS = 30 * 60 * 1000;
 
@@ -16,7 +16,7 @@ function loadHermesClient() {
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) return require(candidate).HermesClient;
   }
-  throw new Error('缺少 hermes-client.js，无法给 Maintainer 发消息');
+  throw new Error('缺少 hermes-client.js，测试通知发不出去');
 }
 
 class NotConfiguredError extends Error {
@@ -45,7 +45,7 @@ function retryableAlertError(err) {
   return /软中断|没有输出|没有开始处理|等待超过|连接在 agent 开始前断开/.test(message);
 }
 
-/** Posts messages into the Maintainer's main Hermes session, one at a time. */
+/** Posts a test notice into the old Hermes session, one at a time. */
 class Notifier {
   constructor(getConfig, log) {
     this.getConfig = getConfig;
@@ -121,7 +121,7 @@ class Notifier {
             : '告警这一轮没有输出，agent 没有开始处理'));
           return;
         }
-        this.log('maintainer turn finished');
+        this.log('notify turn finished');
         done();
       };
       const onComplete = (payload) => {
@@ -143,7 +143,7 @@ class Notifier {
         done(new Error('告警连接在 agent 开始前断开'));
       });
       client.on('request', (payload) => {
-        this.log(`maintainer turn is waiting on an approval (${payload?.method || 'request'}) that this server cannot answer`);
+        this.log(`notify turn is waiting on an approval (${payload?.method || 'request'}) that this server cannot answer`);
       });
       const timer = setTimeout(() => done(new Error('告警等待超过 30 分钟')), HOLD_SOCKET_MS);
       if (typeof timer.unref === 'function') timer.unref();

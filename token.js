@@ -93,28 +93,36 @@ function hideCountdown(which) {
   document.getElementById(`${which}-countdown`).hidden = true;
 }
 
+let activeTipKey = '';
+let tipWidth = 0;
+let tipHeight = 0;
+
 function hideTip() {
   tip.hidden = true;
+  activeTipKey = '';
 }
 
-function placeTip(event, title, lines) {
-  tip.replaceChildren();
-  const heading = document.createElement('b');
-  heading.textContent = title;
-  tip.append(heading);
-  for (const line of lines) {
-    const row = document.createElement('div');
-    row.textContent = line;
-    tip.append(row);
+function placeTip(event, key, title, lines) {
+  if (key !== activeTipKey || tip.hidden) {
+    tip.replaceChildren();
+    const heading = document.createElement('b');
+    heading.textContent = title;
+    tip.append(heading);
+    for (const line of lines) {
+      const row = document.createElement('div');
+      row.textContent = line;
+      tip.append(row);
+    }
+    tip.hidden = false;
+    activeTipKey = key;
+    tipWidth = tip.offsetWidth;
+    tipHeight = tip.offsetHeight;
   }
-  tip.hidden = false;
   const pad = 12;
-  const width = tip.offsetWidth;
-  const height = tip.offsetHeight;
   let x = event.clientX + 14;
   let y = event.clientY + 16;
-  if (x + width > window.innerWidth - pad) x = event.clientX - width - 10;
-  if (y + height > window.innerHeight - pad) y = event.clientY - height - 10;
+  if (x + tipWidth > window.innerWidth - pad) x = event.clientX - tipWidth - 10;
+  if (y + tipHeight > window.innerHeight - pad) y = event.clientY - tipHeight - 10;
   tip.style.left = `${Math.max(pad, x)}px`;
   tip.style.top = `${Math.max(pad, y)}px`;
 }
@@ -196,12 +204,17 @@ function drawDaily() {
     dailyHits.push({ day });
   });
   dailyChart.append(plot, bars);
-  const rowWidth = bars.getBoundingClientRect().width;
+  updateDailyBarMaxWidth();
+}
+
+function updateDailyBarMaxWidth() {
+  const bars = dailyChart.querySelector('.bars');
+  if (!bars) return;
+  const rowWidth = bars.clientWidth;
+  if (!rowWidth) return;
   const sevenColumn = (rowWidth - 4 * 6) / 7;
   const maxBar = Math.max(1, sevenColumn / 2);
-  for (const bar of bars.querySelectorAll('.bar')) {
-    bar.style.maxWidth = `${maxBar}px`;
-  }
+  bars.style.setProperty('--bar-max-width', `${maxBar}px`);
 }
 
 function drawModels() {
@@ -250,6 +263,7 @@ function providerTraffic(days) {
 
 function render() {
   if (!report) return;
+  hideTip();
   const traffic = providerTraffic(report.daily.days);
   document.getElementById('stat-input').textContent = compact(traffic.input);
   document.getElementById('stat-output').textContent = compact(traffic.output);
@@ -309,6 +323,7 @@ function heatLevel(value, cuts) {
 }
 
 function renderHeat() {
+  hideTip();
   const root = document.getElementById('heat-cal');
   root.replaceChildren();
   heatCells.clear();
@@ -398,12 +413,12 @@ async function loadHeatmap(refresh) {
   const gen = ++heatGen;
   if (!refresh) heatTries = 0;
   const slow = window.setTimeout(() => {
-    if (gen !== heatGen) return;
+    if (gen !== heatGen || heat) return;
     showCountdown('heat');
-  }, refresh ? 0 : 400);
+  }, 800);
   let result;
   try {
-    result = await window.tokenUsage.heatmap({ agentIds: [] });
+    result = await window.tokenUsage.heatmap({ agentIds: [], forceRefresh: refresh === true });
   } catch (err) {
     result = { ok: false, error: err?.message || '没有取到用量' };
   }
@@ -416,15 +431,13 @@ async function loadHeatmap(refresh) {
   }
   heat = result.heat;
   renderHeat();
-  if (heat?.partial && heatTries < 4) {
+  hideCountdown('heat');
+  if (heat?.partial && heatTries < 2) {
     heatTries += 1;
-    showCountdown('heat');
     window.setTimeout(() => {
       if (gen === heatGen) loadHeatmap(true);
-    }, 2500);
-    return;
+    }, 4000);
   }
-  hideCountdown('heat');
 }
 
 function markRanges() {
@@ -448,16 +461,17 @@ async function load(refresh) {
   const gen = ++queryGen;
   if (!refresh) partialTries = 0;
   const slow = window.setTimeout(() => {
-    if (gen !== queryGen) return;
+    if (gen !== queryGen || report) return;
     showCountdown('daily');
     showCountdown('model');
-  }, refresh ? 0 : 400);
+  }, 800);
   let result;
   try {
     result = await window.tokenUsage.query({
       daily: querySpec(dailyDays, dailyRange),
       model: querySpec(modelDays, modelRange),
       agentIds: [...selectedAgents],
+      forceRefresh: refresh === true,
     });
   } catch (err) {
     result = { ok: false, error: err?.message || '没有取到用量' };
@@ -473,18 +487,15 @@ async function load(refresh) {
   showStatus('');
   report = result;
   render();
-  const partial = Boolean(result.daily?.partial || result.models?.partial);
-  if (partial && partialTries < 4) {
-    partialTries += 1;
-    showCountdown('daily');
-    showCountdown('model');
-    window.setTimeout(() => {
-      if (gen === queryGen) load(true);
-    }, 2500);
-    return;
-  }
   hideCountdown('daily');
   hideCountdown('model');
+  const partial = Boolean(result.daily?.partial || result.models?.partial);
+  if (partial && partialTries < 2) {
+    partialTries += 1;
+    window.setTimeout(() => {
+      if (gen === queryGen) load(true);
+    }, 4000);
+  }
 }
 
 function todayYmd() {
@@ -766,7 +777,7 @@ dailyChart.addEventListener('mousemove', (event) => {
   const lines = [`合计 ${exact(dayTotal(day))}`].concat(
     STACK.map((part) => `${part.label} ${exact(day[part.key])}`),
   );
-  placeTip(event, shortDate(day.date), lines);
+  placeTip(event, `daily:${day.date}`, shortDate(day.date), lines);
 });
 dailyChart.addEventListener('mouseleave', hideTip);
 
@@ -775,19 +786,24 @@ modelList.addEventListener('mousemove', (event) => {
   if (!row || !modelList.contains(row)) { hideTip(); return; }
   const hit = modelHits[Number(row.dataset.index)];
   if (!hit) { hideTip(); return; }
-  placeTip(event, hit.row.name, [exact(hit.row.total)]);
+  placeTip(event, `model:${row.dataset.index}`, hit.row.name, [exact(hit.row.total)]);
 });
 modelList.addEventListener('mouseleave', hideTip);
 
 document.getElementById('heat-cal').addEventListener('mousemove', (event) => {
   const cell = event.target.closest('.heat-cell');
   if (!cell || !cell.dataset.date) { hideTip(); return; }
-  placeTip(event, shortDate(cell.dataset.date), [`合计 ${exact(heatCells.get(cell.dataset.date) || 0)}`]);
+  placeTip(event, `heat:${cell.dataset.date}`, shortDate(cell.dataset.date), [`合计 ${exact(heatCells.get(cell.dataset.date) || 0)}`]);
 });
 document.getElementById('heat-cal').addEventListener('mouseleave', hideTip);
 
+let resizeRaf = 0;
 window.addEventListener('resize', () => {
-  if (report) render();
+  if (resizeRaf) return;
+  resizeRaf = window.requestAnimationFrame(() => {
+    resizeRaf = 0;
+    updateDailyBarMaxWidth();
+  });
 });
 
 markRanges();

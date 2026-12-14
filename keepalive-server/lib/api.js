@@ -12,7 +12,7 @@ const MAX_BODY_BYTES = 1024 * 1024;
 const GUIDE_DIR = path.join(__dirname, '..');
 const GUIDES = {
   install: { file: '服务端安装.md', title: '服务端安装（安装、启动、停止）' },
-  maintainer: { file: '保活维护.md', title: '保活维护（启动、脚本、重新登录）' },
+  keepalive: { file: '保活维护.md', title: '保活维护（启动、脚本、重新登录）' },
   publish: { file: '日常发布.md', title: '日常发布（占锁、发完解锁）' },
 };
 
@@ -165,7 +165,8 @@ function createApi({ hub, store, notifier, log }) {
       const { pathname } = new URL(req.url, 'http://localhost');
       if (req.method === 'GET' && (pathname === '/api/agent-guide' || pathname.startsWith('/api/agent-guide/'))) {
         const name = pathname.slice('/api/agent-guide'.length).replace(/^\//, '');
-        const guide = GUIDES[name === 'server' ? 'install' : name];
+        const guideName = name === 'server' ? 'install' : name === 'maintainer' ? 'keepalive' : name;
+        const guide = GUIDES[guideName];
         if (name && !guide) {
           sendJson(res, 404, { ok: false, error: `没有这份说明：${name}` });
           return;

@@ -141,11 +141,11 @@
     const notice = platform.status.notice;
     const what = notice.kind === 'script_trouble' ? '检查保活脚本' : '重新登录';
     const relay = relayStatus.get(platform.platform_id);
-    if (relay && relay.at === notice.at && relay.ok) return `${clock(notice.at)} 已通过 Maintainer 发出，请它去${what}`;
-    if (relay && relay.at === notice.at && !relay.ok) return `没通过 Maintainer 发出：${escapeHtml(relay.error)}`;
-    if (notice.state === 'sent') return `${clock(notice.at)} 已通过 Maintainer 发出，请它去${what}`;
+    if (relay && relay.at === notice.at && relay.ok) return `${clock(notice.at)} 已发给运维 agent，请它去${what}`;
+    if (relay && relay.at === notice.at && !relay.ok) return `没发给运维 agent：${escapeHtml(relay.error)}`;
+    if (notice.state === 'sent') return `${clock(notice.at)} 已发给运维 agent，请它去${what}`;
     if (notice.state === 'pending' || notice.state === 'failed' || notice.state === 'not_configured') {
-      return '待通过本机已登录的 Maintainer 发出';
+      return '待发给运维 agent';
     }
     return '没有待处理的掉线';
   }

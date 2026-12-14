@@ -111,6 +111,16 @@ export default [
     },
   },
   {
+    files: ['keepalive-preload.js', 'automation-preload.js', 'token-preload.js'],
+    languageOptions: {
+      sourceType: 'commonjs',
+      globals: {
+        ...globals.node,
+        ...globals.browser,
+      },
+    },
+  },
+  {
     files: ['scripts/codemirror-entry.js'],
     languageOptions: {
       sourceType: 'module',

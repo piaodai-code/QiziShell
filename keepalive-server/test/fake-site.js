@@ -62,7 +62,7 @@ function startFakeSite() {
   });
 }
 
-/** Accepts the Maintainer login used by HermesClient and records every submitted prompt. */
+/** Accepts the Hermes login used by HermesClient and records every submitted prompt. */
 function startFakeHermes() {
   const { WebSocketServer } = require('ws');
   const prompts = [];

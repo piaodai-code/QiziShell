@@ -1,32 +1,56 @@
-:root { color-scheme: light; }
+:root {
+  color-scheme: light;
+  --sheet-width: 540px;
+  --sheet-gutter: 18px;
+  --tab-join-x: 186px;
+  --tab-join-w: 108px;
+}
 html {
   height: 100%;
-  overflow-x: hidden;
-  overflow-y: auto;
+  overflow: hidden;
+  overscroll-behavior: none;
 }
 body {
+  position: relative;
   margin: 0;
-  min-height: 100%;
+  height: 100%;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  overflow: visible;
-  padding: 12px;
+  align-items: flex-start;
+  overflow: hidden;
+  overscroll-behavior: none;
+  padding: 0 var(--sheet-gutter) 12px;
   font: 14px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
   letter-spacing: -0.012em;
   color: #1d1d1f;
   background: #f7f7f9;
 }
+.tab-join {
+  position: absolute;
+  z-index: 5;
+  top: 0;
+  left: var(--tab-join-x);
+  width: var(--tab-join-w);
+  height: 3px;
+  background: #fff;
+  pointer-events: none;
+}
 .pane {
-  flex: 1 0 auto;
-  min-height: calc(100vh - 24px);
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  width: min(var(--sheet-width), 100%);
+  max-width: var(--sheet-width);
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
   display: flex;
   flex-direction: column;
   padding: 21px 20px 14px;
   background: #fff;
-  border: 1px solid #e8e8ec;
-  border-radius: 15px;
-  overflow: visible;
+  border: 1px solid #d1d3da;
+  border-radius: 13px;
+  overflow: hidden;
 }
 .monitor-head {
   display: flex;
@@ -84,7 +108,7 @@ body {
   font-weight: 500;
   color: #77777e;
 }
-.auto-wrap { flex: 1 0 auto; overflow: visible; }
+.auto-wrap { flex: 1 1 auto; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .auto-table {
   width: 100%;
   table-layout: fixed;

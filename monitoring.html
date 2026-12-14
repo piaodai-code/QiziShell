@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none';">
+  <title>Monitoring</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #f7f7f9; color: #1d1d1f; font: 13px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif; }
+    .chrome { height: 78px; box-sizing: border-box; padding: 36px 16px 0 78px; -webkit-app-region: drag; }
+    .tabs { display: flex; align-items: flex-end; gap: 6px; height: 42px; -webkit-app-region: no-drag; }
+    .tab { height: 32px; padding: 0 16px; border: 1px solid #d9dce1; border-bottom-color: #e6e7ea; border-radius: 10px 10px 0 0; background: #eceef1; color: #686c72; font: inherit; cursor: pointer; }
+    .tab.is-active { position: relative; z-index: 1; height: 36px; background: #fff; color: #2d5638; font-weight: 620; border-bottom-color: #fff; }
+  </style>
+</head>
+<body>
+  <header class="chrome">
+    <nav class="tabs" role="tablist" aria-label="Monitoring">
+      <button type="button" class="tab is-active" data-tab="keepalive" role="tab" aria-selected="true">Keep-alive</button>
+      <button type="button" class="tab" data-tab="automation" role="tab" aria-selected="false">Automation</button>
+      <button type="button" class="tab" data-tab="token" role="tab" aria-selected="false">Token</button>
+    </nav>
+  </header>
+  <script src="monitoring.js"></script>
+</body>
+</html>
