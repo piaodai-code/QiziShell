@@ -386,6 +386,26 @@
     }
   }
 
+  async function mergeLiveAvatars() {
+    if (!window.qizi?.listAgents) return;
+    try {
+      const result = await window.qizi.listAgents();
+      const agents = Array.isArray(result?.agents) ? result.agents : [];
+      for (const agent of agents) {
+        if (!agent?.id || !agentCatalog.has(agent.id)) continue;
+        const current = agentCatalog.get(agent.id) || {};
+        agentCatalog.set(agent.id, {
+          ...current,
+          label: current.label || agent.label || agent.id,
+          emoji: current.emoji || agent.emoji || '',
+          avatarDataUrl: agent.avatarDataUrl || current.avatarDataUrl || '',
+        });
+      }
+    } catch {
+      // 历史记录仍用名字显示
+    }
+  }
+
   function buildCatalogFromRecord(record) {
     const catalog = Array.isArray(record?.agentCatalog) ? record.agentCatalog : [];
     if (catalog.length > 0) {
@@ -534,6 +554,7 @@
         return;
       }
       buildCatalogFromRecord(result.record);
+      await mergeLiveAvatars();
       meetingConfig = configFromRecord(result.record);
       applyTranscript(result.record.transcript || [], renderOpts);
       setStatus('只读');

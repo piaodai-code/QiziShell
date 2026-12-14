@@ -6,10 +6,18 @@
  *
  * 验证 findNextMention：最终总结阶段不应因派活里的 @ 再 relay 议事 Agent。
  */
-const { findNextMention } = require('../meeting-group');
+const { createMeetingTranscript } = require('../meeting-transcript');
+const {
+  findNextMention,
+  startMeetingGroupRelay,
+  decideModeratorNudge,
+  noteNudgeFailure,
+} = require('../meeting-group');
 const {
   hasClosingModeratorMessage,
+  hasMeetingAdjournedMarker,
   extractMeetingFinalSummaryText,
+  computeMaxRelayTurns,
   buildMeetingRequirementSections,
   buildModeratorBriefingMessage,
   buildModeratorSpeakNowMessage,
@@ -464,8 +472,170 @@ runCase('只有和已保存文件不一致时才算临时会议', () => {
   if (!drifted.includes('期望结论方向')) throw new Error(`未发现改过的参数：${drifted.join(',')}`);
 });
 
-if (process.exitCode) {
-  console.error('\nmeeting-relay-smoke FAILED');
-  process.exit(1);
+function relayConfig(extra = {}) {
+  return {
+    topic: '选题',
+    draft: '底稿正文',
+    moderatorAgentId: MOD,
+    moderatorLabel: '启孜',
+    participantAgentIds: ['nai_pang', 'mo_bao'],
+    participantLabels: ['奈胖', '墨宝'],
+    roundCount: 2,
+    meetingRequirements: parseMeetingRequirementSections(
+      `---\ntopic: "选题"\n---\n${buildMeetingRequirementSections()}`,
+    ).sections,
+    agentCatalog: [
+      { id: MOD, label: '启孜', emoji: '🦞', avatarDataUrl: 'data:image/png;base64,aaaa' },
+      { id: 'nai_pang', label: '奈胖', emoji: '🐼', avatarDataUrl: 'data:image/png;base64,bbbb' },
+    ],
+    ...extra,
+  };
 }
-console.log('\nmeeting-relay-smoke OK');
+
+runCase('散会口令：反引号、加粗、句号、前文解释都能识别', () => {
+  const samples = [
+    '说明\n`meeting adjourned`',
+    '**meeting adjourned**',
+    'meeting adjourned。',
+    '按规则末行写 meeting adjourned\nmeeting adjourned',
+  ];
+  for (const sample of samples) {
+    if (!hasMeetingAdjournedMarker(sample)) throw new Error(`未识别：${sample}`);
+  }
+  if (hasMeetingAdjournedMarker('meeting adjourned\n后面还有一句')) {
+    throw new Error('口令不在末行时不应识别');
+  }
+});
+
+runCase('同一待派发目标连续 nudge 最多 2 次，失败先等 5 秒再等 15 秒', () => {
+  const stage = 'dispatch:nai_pang';
+  let state = { stageKey: '', count: 0, failCount: 0, retryAt: 0 };
+  let decision = decideModeratorNudge(state, stage, 0);
+  if (decision.action !== 'nudge' || decision.count !== 1) throw new Error('第 1 次应 nudge');
+  state = noteNudgeFailure(decision, 0);
+  if (state.retryAt !== 5000) throw new Error(`第 1 次失败应等 5 秒，实际 ${state.retryAt}`);
+  decision = decideModeratorNudge(state, stage, 1000);
+  if (decision.action !== 'wait') throw new Error('退避未到不应立刻重试');
+  decision = decideModeratorNudge(state, stage, 5000);
+  if (decision.action !== 'nudge' || decision.count !== 2) throw new Error('第 2 次应 nudge');
+  state = noteNudgeFailure(decision, 5000);
+  if (state.retryAt !== 20000) throw new Error(`第 2 次失败应再等 15 秒，实际 ${state.retryAt}`);
+  decision = decideModeratorNudge(state, stage, 20000);
+  if (decision.action !== 'force_final') throw new Error('超过 2 次应强制总结');
+});
+
+runCase('relay 上限按轮次和人数，不再保底 120', () => {
+  const max = computeMaxRelayTurns({
+    roundCount: 2,
+    participantAgentIds: ['a', 'b', 'c', 'd'],
+  });
+  if (max !== 34) throw new Error(`期望 34，实际 ${max}`);
+});
+
+runCase('prompt 不重复任务书', () => {
+  const transcript = createMeetingTranscript({
+    moderatorAgentId: MOD,
+    moderatorLabel: '启孜',
+  });
+  transcript.appendBriefing('任务书很长，不要重复塞进 prompt');
+  transcript.appendModerator('开场白');
+  const prompt = transcript.formatForPrompt();
+  if (prompt.includes('任务书很长')) throw new Error('任务书进了 prompt');
+  if (!prompt.includes('开场白')) throw new Error('开场白丢失');
+});
+
+runCase('取消的会议不提取最终总结', () => {
+  const text = extractMeetingFinalSummaryText({
+    state: 'CANCELLED',
+    moderatorAgentId: MOD,
+    transcript: [mod('**结论** 采用方案 A\nmeeting adjourned')],
+  });
+  if (text) throw new Error('取消记录仍抽出了总结');
+});
+
+async function runRelayFlowCases() {
+  await runCaseAsync('散会口令当场结束时只计 1 次模型调用', async () => {
+    const result = await startMeetingGroupRelay(relayConfig(), {
+      sleep: async () => {},
+      isCancelled: () => false,
+      chatTurn: async () => ({ text: '' }),
+      chatTurnStream: async () => ({ text: '**结论** 采用方案 A\nmeeting adjourned' }),
+      onEvent: () => {},
+      saveRecord: async (record) => record.id,
+    });
+    if (result.relayTurns !== 1) throw new Error(`模型调用 ${result.relayTurns}，期望 1`);
+    if (result.record.state !== 'DONE') throw new Error(result.record.state);
+    if (Object.prototype.hasOwnProperty.call(result.record, 'briefingMessage')) {
+      throw new Error('记录仍保存了 briefingMessage');
+    }
+    const catalog = JSON.stringify(result.record.agentCatalog);
+    if (catalog.includes('avatarDataUrl') || catalog.includes('base64')) {
+      throw new Error(`目录仍含头像：${catalog}`);
+    }
+    if (result.record.agentCatalog[0].emoji !== '🦞') throw new Error('emoji 被丢掉了');
+  });
+
+  await runCaseAsync('取消会议记为 CANCELLED，无散会口令时不标记可转发', async () => {
+    let cancel = false;
+    const events = [];
+    const result = await startMeetingGroupRelay(relayConfig(), {
+      sleep: async () => {},
+      isCancelled: () => cancel,
+      chatTurn: async () => ({ text: '不应执行' }),
+      chatTurnStream: async () => {
+        cancel = true;
+        throw new Error('会议已取消');
+      },
+      onEvent: (event) => events.push(event),
+      saveRecord: async (record) => record.id,
+    });
+    if (result.record?.state !== 'CANCELLED') throw new Error(result.record?.state || '没有记录');
+    const cancelled = events.find((event) => event.type === 'cancelled');
+    if (!cancelled) throw new Error('没有 cancelled 事件');
+    if (cancelled.payload?.hasFinalSummary) throw new Error('没有散会口令却允许转发');
+    if (events.some((event) => event.type === 'done')) throw new Error('取消后仍发出 done');
+  });
+
+  await runCaseAsync('无 @ 的主持消息 nudge 两次后强制总结，失败不会立刻重试', async () => {
+    let clock = 0;
+    let calls = 0;
+    const callAt = [];
+    const result = await startMeetingGroupRelay(relayConfig(), {
+      now: () => clock,
+      sleep: async (ms) => { clock += ms; },
+      isCancelled: () => false,
+      chatTurn: async () => ({ text: '' }),
+      chatTurnStream: async () => {
+        calls += 1;
+        callAt.push(clock);
+        if (calls === 1) return { text: '先开场，这轮不派发' };
+        if (calls < 4) return { text: '' };
+        return { text: '**结论** 先停\nmeeting adjourned' };
+      },
+      onEvent: () => {},
+      saveRecord: async (record) => record.id,
+    });
+    if (calls !== 4) throw new Error(`模型调用 ${calls}，期望开场 + 2 次 nudge + 1 次强制总结`);
+    if (callAt[2] - callAt[1] < 5000) throw new Error(`第 2 次 nudge 没有退避：${callAt.join(',')}`);
+    if (callAt[3] - callAt[2] < 15000) throw new Error(`强制总结前没有第二次退避：${callAt.join(',')}`);
+    if (result.relayTurns !== 4) throw new Error(`relayTurns ${result.relayTurns}`);
+  });
+}
+
+function runCaseAsync(name, fn) {
+  return fn().then(() => {
+    console.log(`✓ ${name}`);
+  }).catch((err) => {
+    console.error(`✗ ${name}`);
+    console.error(`  ${err.message}`);
+    process.exitCode = 1;
+  });
+}
+
+runRelayFlowCases().then(() => {
+  if (process.exitCode) {
+    console.error('\nmeeting-relay-smoke FAILED');
+    process.exit(1);
+  }
+  console.log('\nmeeting-relay-smoke OK');
+});

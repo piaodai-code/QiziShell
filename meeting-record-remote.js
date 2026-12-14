@@ -197,6 +197,7 @@ function localPriorEntries() {
       continue;
     }
     const prepared = prepareRecord(record);
+    if (prepared.state === 'CANCELLED') continue;
     if (!prepared.id || !prepared.finalSummary) continue;
     const finishedAt = prepared.finishedAt || prepared.startedAt;
     if (!isWithinLedgerWindow(finishedAt)) continue;
@@ -222,6 +223,7 @@ async function listPriorSummaries(request, topic) {
       const seen = new Set();
       const merged = [];
       for (const entry of remote) {
+        if (entry.state === 'CANCELLED') continue;
         if (entry.topic !== key || !entry.finalSummary || !isWithinLedgerWindow(entry.finishedAt)) continue;
         seen.add(entry.id);
         merged.push({

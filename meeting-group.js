@@ -26,6 +26,7 @@ const {
   capMeetingSpeech,
   capModeratorSpeech,
   resolveModeratorSpeechMode,
+  resolveRoundDispatchState,
   computeMaxRelayTurns,
   normalizeRoundCount,
   resolveRosterLabel,
@@ -37,6 +38,8 @@ const {
 } = require('./meeting-protocol');
 
 const RELAY_POLL_MS = 1500;
+const TRANSCRIPT_EMIT_MS = 120;
+const NUDGE_BACKOFF_MS = [5000, 15000];
 const PARTICIPANT_TURN_TIMEOUT_MS = 180_000;
 const MODERATOR_NUDGE_TIMEOUT_MS = 180_000;
 const STALE_PARTICIPANT_LOOPS_MAX = 4;
@@ -44,6 +47,64 @@ const MEETING_IDLE_WATCHDOG_MS = 120_000;
 const MEETING_IDLE_WATCHDOG_SUMMARY_MS = 180_000;
 const MEETING_IDLE_MAX_STRIKES = 3;
 const MEETING_IDLE_END_REASON = '长时间无议事 Agent 反馈，已强制提前总结并结束会议';
+
+function slimAgentCatalog(catalog) {
+  if (!Array.isArray(catalog)) return [];
+  return catalog.map((agent) => {
+    if (!agent?.id) return null;
+    return {
+      id: agent.id,
+      label: agent.label || agent.name || agent.id,
+      emoji: agent.emoji || agent.avatarEmoji || '',
+    };
+  }).filter(Boolean);
+}
+
+function meetingNudgeStageKey(messages, roster, moderatorAgentId, roundCount) {
+  const speechMode = resolveModeratorSpeechMode(messages, roster, moderatorAgentId, roundCount);
+  const state = resolveRoundDispatchState(messages, roster, roundCount);
+  const target = state.remaining?.[0]?.agentId || speechMode.kind;
+  return `${speechMode.kind}:${target}`;
+}
+
+function decideModeratorNudge(state, stageKey, now) {
+  const current = state || { stageKey: '', count: 0, failCount: 0, retryAt: 0 };
+  let count = current.count || 0;
+  let failCount = current.failCount || 0;
+  let retryAt = current.retryAt || 0;
+  if (stageKey !== current.stageKey) {
+    count = 0;
+    failCount = 0;
+    retryAt = 0;
+  }
+  if (retryAt && now < retryAt) {
+    return { action: 'wait', count, failCount, retryAt, stageKey };
+  }
+  if (count >= 2) {
+    return { action: 'force_final', count, failCount, retryAt: 0, stageKey };
+  }
+  return { action: 'nudge', count: count + 1, failCount, retryAt: 0, stageKey };
+}
+
+function noteNudgeFailure(state, now) {
+  const failCount = (state?.failCount || 0) + 1;
+  const delay = NUDGE_BACKOFF_MS[Math.min(failCount, NUDGE_BACKOFF_MS.length) - 1];
+  return {
+    stageKey: state?.stageKey || '',
+    count: state?.count || 0,
+    failCount,
+    retryAt: now + delay,
+  };
+}
+
+function meetingHasAdjournedSummary(messages, moderatorAgentId) {
+  return (messages || []).some((msg) => (
+    msg
+    && msg.speakerLabel !== '任务书'
+    && msg.speakerAgentId === moderatorAgentId
+    && hasMeetingAdjournedMarker(msg.text)
+  ));
+}
 
 function chatTurnText(result) {
   if (typeof result === 'string') return result.trim();
@@ -64,6 +125,7 @@ async function startMeetingGroupRelay(config, deps) {
     saveRecord,
     isCancelled,
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    now = Date.now,
   } = deps;
 
   validateRelayConfig(config);
@@ -93,8 +155,31 @@ async function startMeetingGroupRelay(config, deps) {
   const roster = buildRoster(config);
   const transcript = createMeetingTranscript(config);
 
-  const emitTranscript = () => {
-    onEvent?.({ type: 'transcript', payload: { messages: transcript.getMessages() } });
+  let emitTimer = null;
+  let emitPending = false;
+  const emitTranscript = ({ force = false } = {}) => {
+    const send = () => {
+      if (emitTimer) {
+        clearTimeout(emitTimer);
+        emitTimer = null;
+      }
+      emitPending = false;
+      onEvent?.({ type: 'transcript', payload: { messages: transcript.getMessages() } });
+    };
+    if (force) {
+      send();
+      return;
+    }
+    if (emitTimer) {
+      emitPending = true;
+      return;
+    }
+    send();
+    emitTimer = setTimeout(() => {
+      emitTimer = null;
+      if (emitPending) send();
+    }, TRANSCRIPT_EMIT_MS);
+    emitTimer.unref?.();
   };
 
   const briefingMessage = buildModeratorBriefingMessage({
@@ -137,14 +222,22 @@ async function startMeetingGroupRelay(config, deps) {
 
   const mustReadReport = Boolean(String(config.meetingRequirements?.['阅读报告'] || '').trim());
 
+  let relayTurns = 0;
+  function consumeRelayTurn() {
+    relayTurns += 1;
+    if (relayTurns > maxRelayTurns) {
+      throw new Error(`会议 relay 超过安全上限（${maxRelayTurns}），已停止`);
+    }
+  }
+
   async function streamModerator(message, turnOpts = {}) {
+    consumeRelayTurn();
     if (typeof chatTurnStream === 'function') {
       return chatTurnStream(moderatorSessionKey, message, {
         ...turnOpts,
         onDelta: (text) => {
           transcript.upsertModeratorStream(text, { streaming: true });
           emitTranscript();
-          onEvent?.({ type: 'moderator_delta', payload: { text } });
         },
       });
     }
@@ -152,8 +245,7 @@ async function startMeetingGroupRelay(config, deps) {
     const text = result?.text || '';
     if (text) {
       transcript.appendModerator(text);
-      emitTranscript();
-      onEvent?.({ type: 'moderator_delta', payload: { text } });
+      emitTranscript({ force: true });
     }
     return result;
   }
@@ -169,12 +261,17 @@ async function startMeetingGroupRelay(config, deps) {
     }
   }
 
+  let cancelExit = false;
+  let moderatorReply = '';
+  let endedEarly = false;
+  let endReason = '';
+  try {
   let streamResult = await streamModeratorOrEmpty(briefingMessage, {
     timeoutMs: 180_000,
     absoluteTimeoutMs: mustReadReport ? 8 * 60 * 1000 : 180_000,
     stopOnTools: !mustReadReport,
   });
-  let moderatorReply = chatTurnText(streamResult);
+  moderatorReply = chatTurnText(streamResult);
   if (!moderatorReply) {
     onEvent?.({ type: 'briefing_redirect', payload: {} });
     transcript.finalizeStreaming();
@@ -195,9 +292,11 @@ async function startMeetingGroupRelay(config, deps) {
   if (moderatorReply) {
     moderatorReply = capMeetingSpeech(moderatorReply, MEETING_MODERATOR_HARD_CHARS);
     const last = transcript.getMessagesMutable().slice(-1)[0];
-    if (last?.streaming || last?.speakerAgentId === config.moderatorAgentId) {
+    if (last && last.speakerLabel !== '任务书' && (last.streaming || last.speakerAgentId === config.moderatorAgentId)) {
       last.text = moderatorReply;
       last.streaming = false;
+    } else {
+      transcript.appendModerator(moderatorReply);
     }
   }
   emitTranscript();
@@ -207,16 +306,13 @@ async function startMeetingGroupRelay(config, deps) {
   onEvent?.({ type: 'relay_started', payload: { sessionKey: moderatorSessionKey } });
 
   const processedMentionKeys = new Set();
-  let relayTurns = 0;
   let nudgedAfterParticipant = false;
-  let lastNudgedMessageIndex = -1;
+  let nudgeState = { stageKey: '', count: 0, failCount: 0, retryAt: 0 };
   let staleParticipantLoops = 0;
   let lastParticipantActivityAt = Date.now();
   let idleWatchdogStrikes = 0;
   let lastWatchdogAt = 0;
   let inFlightTurn = false;
-  let endedEarly = false;
-  let endReason = '';
 
   function touchParticipantActivity() {
     lastParticipantActivityAt = Date.now();
@@ -362,6 +458,7 @@ async function startMeetingGroupRelay(config, deps) {
     }
     onEvent?.({ type: 'moderator_nudge', payload: { reason } });
     inFlightTurn = true;
+    consumeRelayTurn();
     try {
       const nudgeReply = chatTurnText(await chatTurnStream(
         moderatorSessionKey,
@@ -385,7 +482,6 @@ async function startMeetingGroupRelay(config, deps) {
           onDelta: (text) => {
             transcript.upsertModeratorStream(text, { streaming: true });
             emitTranscript();
-            onEvent?.({ type: 'moderator_delta', payload: { text } });
           },
         },
       ));
@@ -427,7 +523,8 @@ async function startMeetingGroupRelay(config, deps) {
       return true;
     } catch (err) {
       transcript.finalizeStreaming();
-      emitTranscript();
+      emitTranscript({ force: true });
+      if (isCancelled?.() || /会议已取消/.test(err?.message || '')) throw err;
       onEvent?.({
         type: 'moderator_nudge_error',
         payload: { reason, error: err?.message || String(err) },
@@ -439,11 +536,6 @@ async function startMeetingGroupRelay(config, deps) {
   }
 
   while (!isCancelled?.()) {
-    relayTurns += 1;
-    if (relayTurns > maxRelayTurns) {
-      throw new Error(`会议 relay 超过安全上限（${maxRelayTurns}），已停止`);
-    }
-
     const messages = transcript.getMessagesMutable();
 
     if (hasClosingModeratorMessage(
@@ -499,12 +591,15 @@ async function startMeetingGroupRelay(config, deps) {
       let replyText = '';
       inFlightTurn = true;
       try {
+        consumeRelayTurn();
         const result = await chatTurn(participantSessionKey, prompt, {
           timeoutMs: PARTICIPANT_TURN_TIMEOUT_MS,
+          absoluteTimeoutMs: mustReadReport ? 8 * 60 * 1000 : PARTICIPANT_TURN_TIMEOUT_MS,
         });
         replyText = String(result?.text || '').trim();
         replyText = capMeetingSpeech(replyText, MEETING_PARTICIPANT_HARD_CHARS);
       } catch (err) {
+        if (isCancelled?.() || /会议已取消/.test(err?.message || '')) throw err;
         onEvent?.({
           type: 'participant_turn_error',
           payload: {
@@ -589,7 +684,6 @@ async function startMeetingGroupRelay(config, deps) {
         if (nudgedAfterParticipant) {
           break;
         }
-        lastNudgedMessageIndex = -1;
         const ok = await runModeratorNudge({
           reason: 'final_phase_after_participant',
           buildPrompt: buildModeratorIdlePrompt,
@@ -602,7 +696,6 @@ async function startMeetingGroupRelay(config, deps) {
         continue;
       }
       if (!nudgedAfterParticipant) {
-        lastNudgedMessageIndex = -1;
         const ok = await runModeratorNudge({
           reason: 'after_participant',
           buildPrompt: buildModeratorContinuePrompt,
@@ -611,6 +704,7 @@ async function startMeetingGroupRelay(config, deps) {
           lastSpeakerLabel: resolveRosterLabel(roster, last.speakerAgentId),
         });
         nudgedAfterParticipant = ok;
+        if (!ok) nudgeState = noteNudgeFailure(nudgeState, now());
         staleParticipantLoops = ok ? 0 : staleParticipantLoops + 1;
         if (!ok && staleParticipantLoops >= STALE_PARTICIPANT_LOOPS_MAX) {
           nudgedAfterParticipant = false;
@@ -643,43 +737,81 @@ async function startMeetingGroupRelay(config, deps) {
       if (isModeratorPostCloseStub(last.text)) {
         break;
       }
-      const lastIndex = visible.length - 1;
-      if (lastNudgedMessageIndex !== lastIndex) {
-        lastNudgedMessageIndex = lastIndex;
-        nudgedAfterParticipant = false;
-        const speechMode = resolveModeratorSpeechMode(
-          visible,
-          roster,
-          config.moderatorAgentId,
-          roundCount,
-        );
-        const ok = await runModeratorNudge({
-          reason: 'idle',
-          buildPrompt: buildModeratorIdlePrompt,
-          visible,
-          speechMode,
-          lastSpeakerLabel: '',
-        });
-        if (!ok) {
-          lastNudgedMessageIndex = -1;
-        }
-        if (await endLoopIteration({ skipWatchdog: true }) === 'break') break;
+      const stageKey = meetingNudgeStageKey(
+        visible,
+        roster,
+        config.moderatorAgentId,
+        roundCount,
+      );
+      const decision = decideModeratorNudge(nudgeState, stageKey, now());
+      nudgeState = {
+        stageKey: decision.stageKey,
+        count: decision.count,
+        failCount: decision.failCount,
+        retryAt: decision.retryAt,
+      };
+      if (decision.action === 'wait') {
+        if (await endLoopIteration() === 'break') break;
         continue;
       }
+      nudgedAfterParticipant = false;
+      if (decision.action === 'force_final') {
+        await runModeratorNudge({
+          reason: 'nudge_cap',
+          buildPrompt: buildModeratorForceFinalSummaryPrompt,
+          visible,
+          speechMode: {
+            kind: 'final_summary',
+            softChars: MEETING_MODERATOR_FINAL_SOFT_CHARS,
+            hardChars: 0,
+          },
+          lastSpeakerLabel: '',
+        });
+        endedEarly = true;
+        endReason = '主持连续未派发，已强制总结并结束';
+        break;
+      }
+      const speechMode = resolveModeratorSpeechMode(
+        visible,
+        roster,
+        config.moderatorAgentId,
+        roundCount,
+      );
+      const ok = await runModeratorNudge({
+        reason: 'idle',
+        buildPrompt: buildModeratorIdlePrompt,
+        visible,
+        speechMode,
+        lastSpeakerLabel: '',
+      });
+      if (!ok) nudgeState = noteNudgeFailure(nudgeState, now());
+      if (await endLoopIteration({ skipWatchdog: true }) === 'break') break;
+      continue;
     }
 
     if (await endLoopIteration() === 'break') break;
   }
+  } catch (err) {
+    if (isCancelled?.() || /会议已取消/.test(err?.message || '')) {
+      cancelExit = true;
+    } else {
+      emitTranscript({ force: true });
+      throw err;
+    }
+  }
+  if (isCancelled?.()) cancelExit = true;
 
   transcript.finalizeStreaming();
-  emitTranscript();
+  emitTranscript({ force: true });
 
   const finalMessages = transcript.getMessages();
+  const hasFinalSummary = meetingHasAdjournedSummary(finalMessages, config.moderatorAgentId);
+  const recordState = cancelExit ? 'CANCELLED' : (endedEarly ? 'DONE_EARLY_IDLE' : 'DONE');
   const record = {
     id: meetingId,
     mode: 'a2a_transcript_v1',
-    state: endedEarly ? 'DONE_EARLY_IDLE' : 'DONE',
-    endReason: endedEarly ? endReason : '',
+    state: recordState,
+    endReason: cancelExit ? '会议已取消' : (endedEarly ? endReason : ''),
     topic: config.topic,
     draft: config.draft,
     goal: config.goal || '',
@@ -690,9 +822,8 @@ async function startMeetingGroupRelay(config, deps) {
     moderatorAgentId: config.moderatorAgentId,
     moderatorLabel: config.moderatorLabel || config.moderatorAgentId,
     participantAgentIds: [...config.participantAgentIds],
-    agentCatalog: Array.isArray(config.agentCatalog) ? config.agentCatalog : [],
+    agentCatalog: slimAgentCatalog(config.agentCatalog),
     sessionKey: moderatorSessionKey,
-    briefingMessage,
     moderatorReply,
     transcript: finalMessages,
     startedAt,
@@ -706,6 +837,22 @@ async function startMeetingGroupRelay(config, deps) {
   } catch (err) {
     recordError = err.message || String(err);
     onEvent?.({ type: 'record_error', payload: { error: recordError } });
+  }
+
+  if (cancelExit) {
+    onEvent?.({
+      type: 'cancelled',
+      payload: {
+        meetingId,
+        recordPath,
+        recordError,
+        sessionKey: moderatorSessionKey,
+        messages: finalMessages,
+        state: 'CANCELLED',
+        hasFinalSummary,
+      },
+    });
+    return { ok: false, cancelled: true, relayTurns, record, recordPath };
   }
 
   onEvent?.({
@@ -722,7 +869,7 @@ async function startMeetingGroupRelay(config, deps) {
     },
   });
 
-  return { ok: true, record, recordPath };
+  return { ok: true, relayTurns, record, recordPath };
 }
 
 function buildRoster(config) {
@@ -828,4 +975,9 @@ function validateRelayConfig(config) {
 module.exports = {
   startMeetingGroupRelay,
   findNextMention,
+  decideModeratorNudge,
+  noteNudgeFailure,
+  meetingNudgeStageKey,
+  meetingHasAdjournedSummary,
+  slimAgentCatalog,
 };

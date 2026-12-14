@@ -20,22 +20,33 @@ const MEETING_TRANSCRIPT_TOTAL_CHARS = 0;
 /** 主持在真正结束会议时写入；系统只认此口令停止 relay（勿在任务书/讨论正文中使用） */
 const MEETING_ADJOURN_KEYWORD = 'meeting adjourned';
 
+function normalizeAdjournLine(line) {
+  let text = String(line || '').trim();
+  let previous = '';
+  while (text && text !== previous) {
+    previous = text;
+    text = text.replace(/[.!！?？…。]+$/g, '').trim();
+    text = text.replace(/^[*_`~"'“”‘’「」『』]+|[*_`~"'“”‘’「」『』]+$/g, '').trim();
+  }
+  return text;
+}
+
 function hasMeetingAdjournedMarker(text) {
   const t = String(text || '').trim();
   if (!t) return false;
   const lines = t.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   if (!lines.length) return false;
-  const lastLine = lines[lines.length - 1];
-  if (!/^meeting\s+adjourned[.!！?？…]*$/i.test(lastLine)) return false;
+  const lastLine = normalizeAdjournLine(lines[lines.length - 1]);
+  if (!/^meeting\s+adjourned$/i.test(lastLine)) return false;
   // 仅末行单独一行算收尾；正文里解释/引用口令（如「末行写 meeting adjourned」）允许
   for (let i = 0; i < lines.length - 1; i += 1) {
-    if (/^meeting\s+adjourned[.!！?？]*$/i.test(lines[i])) return false;
+    if (/^meeting\s+adjourned$/i.test(normalizeAdjournLine(lines[i]))) return false;
   }
   return true;
 }
 
 function meetingAdjournInstruction() {
-  return `末行**单独一行**写 \`${MEETING_ADJOURN_KEYWORD}\`（全小写；正文可解释口令，但不要在前文再单独占一行写同一句）`;
+  return `末行单独写：${MEETING_ADJOURN_KEYWORD}`;
 }
 
 function normalizeRoundCount(value) {
@@ -58,7 +69,7 @@ function moderatorSummaryRules({ final = false } = {}) {
       '  - **输出格式**（按顺序，每项一行；不要散文、不要铺垫）：',
       '    **结论** …（1–3 条编号，写「决定了什么」）',
       '    **分歧/风险** …（无则写「无」；各一句）',
-      `    \`${MEETING_ADJOURN_KEYWORD}\`（**必须为本条发言最后一行/最后一句**）`,
+      `    ${MEETING_ADJOURN_KEYWORD}（必须为本条发言最后一行，单独一行，不要加反引号、加粗或句号）`,
       '  - 不要输出「派活」这一项。',
     ]
     : [
@@ -267,8 +278,8 @@ function computeMaxRelayTurns(config) {
   const rounds = normalizeRoundCount(config?.roundCount);
   const participants = Array.isArray(config?.participantAgentIds)
     ? config.participantAgentIds.length
-    : 4;
-  return Math.max(120, rounds * participants * 14 + 40);
+    : 1;
+  return rounds * Math.max(participants, 1) * 3 + 10;
 }
 
 function resolveRosterLabel(roster, agentId) {
@@ -1123,6 +1134,7 @@ function buildPriorTopicsSection(entries, { emptyNote = true } = {}) {
 }
 
 function extractMeetingFinalSummaryText(record) {
+  if (String(record?.state || '').trim() === 'CANCELLED') return '';
   const messages = record?.transcript;
   const moderatorAgentId = record?.moderatorAgentId;
   if (!Array.isArray(messages) || !moderatorAgentId) return '';
@@ -1406,6 +1418,7 @@ module.exports = {
   meetingSummaryGuidance,
   moderatorSpeechGuidance,
   resolveModeratorSpeechMode,
+  resolveRoundDispatchState,
   capModeratorSpeech,
   capMeetingSpeech,
   truncateMeetingSpeech,

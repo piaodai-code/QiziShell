@@ -162,7 +162,6 @@ contextBridge.exposeInMainWorld('qizi', {
   openKeepalive: () => ipcRenderer.invoke('keepalive:open'),
   startMeeting: (config) => ipcRenderer.invoke('qizi-meeting:start', config),
   cancelMeeting: () => ipcRenderer.invoke('qizi-meeting:cancel'),
-  getMeetingStatus: () => ipcRenderer.invoke('qizi-meeting:status'),
   listMeetingRecords: () => ipcRenderer.invoke('qizi-meeting:list-records'),
   listPriorTopics: (topic) => ipcRenderer.invoke('qizi-meeting:prior-topics', topic),
   listMeetingPresets: () => ipcRenderer.invoke('qizi-meeting:presets:list'),
@@ -171,7 +170,6 @@ contextBridge.exposeInMainWorld('qizi', {
   deleteMeetingPreset: (payload) => ipcRenderer.invoke('qizi-meeting:presets:delete', payload),
   openMeetingHelp: () => ipcRenderer.invoke('qizi-meeting:open-help'),
   loadMeetingRecord: (payload) => ipcRenderer.invoke('qizi-meeting:load-record', payload),
-  loadMeetingHistory: (payload) => ipcRenderer.invoke('qizi-meeting:load-history', payload),
   sendMeetingOwnerNote: (text) => ipcRenderer.invoke('qizi-meeting:send-owner-note', { text }),
   exitMeeting: () => ipcRenderer.invoke('qizi-meeting:exit'),
   onMeetingEvent: (callback) => {

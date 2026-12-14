@@ -120,6 +120,7 @@ function loadEntries() {
 }
 
 function recordMeetingDecision(record) {
+  if (String(record?.state || '').trim() === 'CANCELLED') return { ok: false, skipped: true };
   const entry = entryFromRecord(record);
   if (!entry) return { ok: false, skipped: true };
   const entries = loadEntries().filter((item) => item.meetingId !== entry.meetingId);

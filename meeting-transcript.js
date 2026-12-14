@@ -118,6 +118,7 @@ function createMeetingTranscript(config) {
     const audience = options.audience || 'moderator';
     const source = messages.filter((m) => {
       if (!m.text?.trim() || m.streaming) return false;
+      if (m.speakerLabel === '任务书' && options.includeBriefing !== true) return false;
       if (audience === 'participant' && m.moderatorOnly) return false;
       return true;
     });

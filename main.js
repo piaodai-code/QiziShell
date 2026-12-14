@@ -334,7 +334,6 @@ let activeMeetingRelay = null;
 let activeMeetingForwardConfig = null;
 /** @type {Array<object>} */
 let activeMeetingTranscript = [];
-let meetingHistoryPollTimer = null;
 let controlUiWindow = null;
 let controlUiLaunchUrl = null;
 // Created here, ahead of dockWanted()'s first run. Everything it is handed is a hoisted function.
@@ -1810,175 +1809,12 @@ const {
   chatHistoryTextMaxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
 });
 
-function lookupMeetingAgentLabel(agentId, meta) {
-  if (!agentId) return 'Agent';
-  if (agentId === meta?.moderatorAgentId) {
-    return meta?.moderatorLabel || agentId;
-  }
-  const catalog = meta?.agentCatalog;
-  if (Array.isArray(catalog)) {
-    const found = catalog.find((a) => a.id === agentId);
-    if (found?.label || found?.name) return found.label || found.name;
-  }
-  return agentId;
-}
-
-function extractHistoryAgentId(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const candidates = [
-    raw.agentId,
-    raw.senderAgentId,
-    raw.meta?.agentId,
-    raw.meta?.senderAgentId,
-    raw.sender?.agentId,
-  ];
-  for (const value of candidates) {
-    if (typeof value === 'string' && value.trim()) return value.trim();
-  }
-  return null;
-}
-
-function extractHistoryLabel(raw) {
-  if (!raw || typeof raw !== 'object') return '';
-  const label = raw.label || raw.senderLabel || raw.meta?.label;
-  return typeof label === 'string' ? label.trim() : '';
-}
-
-function resolveInjectedSpeaker(label, meta) {
-  const participantIds = new Set(meta?.participantAgentIds || []);
-  const idMatch = label.match(/\(@([a-zA-Z0-9_-]+)\)/);
-  if (idMatch && participantIds.has(idMatch[1])) {
-    return {
-      agentId: idMatch[1],
-      label: lookupMeetingAgentLabel(idMatch[1], meta),
-    };
-  }
-  const prefix = label.split('(')[0].trim();
-  if (prefix) {
-    const catalog = meta?.agentCatalog;
-    if (Array.isArray(catalog)) {
-      const found = catalog.find((a) => a.label === prefix || a.name === prefix);
-      if (found && participantIds.has(found.id)) {
-        return { agentId: found.id, label: found.label || found.name || found.id };
-      }
-    }
-  }
-  return null;
-}
-
-function convertMeetingHistoryMessages(serverMessages, meta) {
-  if (!Array.isArray(serverMessages)) return [];
-  const moderatorId = meta?.moderatorAgentId;
-  const participantIds = new Set(meta?.participantAgentIds || []);
-  let briefingSeen = false;
-
-  return serverMessages
-    .filter((m) => !shouldHideHistoryMessage(m))
-    .map((raw) => {
-      const role = normalizeHistoryRole(raw?.role ?? raw?.who);
-      const { text, images } = extractMessageParts(raw);
-      const files = extractOpenClawFileMeta(raw);
-      let resolvedText = text;
-      if (!resolvedText && raw?.errorMessage) {
-        resolvedText = `[错误] ${raw.errorMessage}`;
-      }
-      if (!resolvedText && images.length === 0 && files.length === 0) return null;
-
-      const injectLabel = extractHistoryLabel(raw);
-      const injectedSpeaker = injectLabel ? resolveInjectedSpeaker(injectLabel, meta) : null;
-      const agentId = injectedSpeaker?.agentId || extractHistoryAgentId(raw);
-      let who = 'them';
-      let speakerAgentId = agentId;
-      let speakerLabel = injectedSpeaker?.label || lookupMeetingAgentLabel(agentId, meta);
-
-      if (role === 'user') {
-        if (resolvedText.startsWith('[系统')) return null;
-        if (!briefingSeen && resolvedText.includes('【QiziShell 会议模式')) {
-          briefingSeen = true;
-          who = 'me';
-          speakerAgentId = null;
-          speakerLabel = '任务书';
-        } else if (agentId && agentId !== moderatorId && participantIds.has(agentId)) {
-          who = 'them';
-          speakerLabel = lookupMeetingAgentLabel(agentId, meta);
-        } else if (agentId === moderatorId) {
-          who = 'me';
-          speakerLabel = lookupMeetingAgentLabel(moderatorId, meta);
-        } else {
-          who = 'me';
-          speakerAgentId = null;
-          speakerLabel = '老大';
-        }
-      } else if (role === 'assistant') {
-        if (injectedSpeaker) {
-          who = 'them';
-          speakerAgentId = injectedSpeaker.agentId;
-          speakerLabel = injectedSpeaker.label;
-        } else if (agentId && agentId !== moderatorId && participantIds.has(agentId)) {
-          who = 'them';
-          speakerLabel = lookupMeetingAgentLabel(agentId, meta);
-        } else {
-          who = 'me';
-          speakerAgentId = moderatorId;
-          speakerLabel = lookupMeetingAgentLabel(moderatorId, meta);
-        }
-      }
-
-      const sent = extractMessageSentTimeFromRaw(raw);
-      const displayTime = sent.time
-        ? sent.time.match(/\d{2}:\d{2}/)?.[0] || sent.time
-        : '';
-
-      return {
-        who,
-        text: resolvedText,
-        images: images.length > 0 ? images : undefined,
-        files: files.length > 0 ? files : undefined,
-        time: displayTime,
-        sentTime: sent.time || undefined,
-        sentAtMs: sent.sentAtMs ?? undefined,
-        stopReason: assistantStopReason(raw) || undefined,
-        streaming: false,
-        speakerAgentId: speakerAgentId || undefined,
-        speakerLabel,
-        meeting: true,
-      };
-    })
-    .filter(Boolean);
-}
-
-async function fetchMeetingHistory(sessionKey, meta) {
-  const client = ensureGateway();
-  await client.waitForConnect();
-  const result = await client.request('chat.history', {
-    sessionKey,
-    limit: 200,
-    maxChars: CHAT_HISTORY_TEXT_MAX_CHARS,
-  });
-  return convertMeetingHistoryMessages(result?.messages || [], meta);
-}
-
-function broadcastMeetingHistory(messages) {
-  broadcastMeetingEvent({
-    type: 'history',
-    payload: { messages },
-  });
-}
-
-function stopMeetingHistoryPoll() {
-  if (meetingHistoryPollTimer) {
-    clearInterval(meetingHistoryPollTimer);
-    meetingHistoryPollTimer = null;
-  }
-}
-
 function setActiveMeetingMeta(meta) {
   activeMeetingMeta = meta;
   activeMeetingSessionKey = meta?.sessionKey || null;
 }
 
 function clearActiveMeeting() {
-  stopMeetingHistoryPoll();
   activeMeetingSessionKey = null;
   activeMeetingMeta = null;
   activeMeetingRelay = null;
@@ -2725,18 +2561,6 @@ function runMeetingChatTurn(sessionKey, message, {
   });
 }
 
-function refreshMeetingHistorySoon() {
-  if (!activeMeetingSessionKey || !activeMeetingMeta) return;
-  void (async () => {
-    try {
-      const messages = await fetchMeetingHistory(activeMeetingSessionKey, activeMeetingMeta);
-      broadcastMeetingHistory(messages);
-    } catch {
-      // ignore
-    }
-  })();
-}
-
 async function injectMeetingChatMessage(sessionKey, message, label) {
   const client = ensureGateway();
   await client.waitForConnect();
@@ -2918,7 +2742,28 @@ async function runMeetingBriefingFlow(config) {
           })();
           return;
         }
-        if (event.type === 'error' || event.type === 'cancelled') {
+        if (event.type === 'cancelled') {
+          void (async () => {
+            let forwardResult = null;
+            if (event.payload?.hasFinalSummary) {
+              forwardResult = await maybeForwardMeetingConclusion(
+                config,
+                event.payload.messages,
+                event.payload.meetingId,
+              );
+            }
+            clearActiveMeeting();
+            broadcastMeetingEvent(event);
+            if (forwardResult) {
+              broadcastMeetingEvent({
+                type: 'post_meeting_forward',
+                payload: forwardResult,
+              });
+            }
+          })();
+          return;
+        }
+        if (event.type === 'error') {
           clearActiveMeeting();
         }
         broadcastMeetingEvent(event);
@@ -2980,9 +2825,6 @@ function handleSessionsChangedEvent(payload) {
       if (session?.key) keys.add(session.key);
     }
   }
-  if (activeMeetingSessionKey && keys.has(activeMeetingSessionKey)) {
-    refreshMeetingHistorySoon();
-  }
   const currentSession = getSessionKey();
   const affectsCurrent = keys.size === 0 || keys.has(currentSession);
   for (const key of keys) {
@@ -3006,9 +2848,6 @@ function handleGatewayChatEvent(payload) {
   if (handleHandoffGatewayChatEvent(payload)) return;
   if (handleMeetingGatewayChatEvent(payload)) return;
   if (activeMeetingSessionKey && payload.sessionKey === activeMeetingSessionKey) {
-    if (payload.state === 'final' || payload.state === 'aborted' || payload.state === 'error') {
-      refreshMeetingHistorySoon();
-    }
     return;
   }
   const matched = findOwnedRunForChatPayload(payload);
@@ -4721,24 +4560,25 @@ ipcMain.handle('qizi-meeting:start', async (event, config) => {
 ipcMain.handle('qizi-meeting:cancel', async (event) => {
   if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
   meetingBriefingCancelled = true;
-  let forwardResult = null;
-  if (activeMeetingForwardConfig?.postMeetingExecAgentId && activeMeetingTranscript.length > 0) {
-    forwardResult = await maybeForwardMeetingConclusion(
-      activeMeetingForwardConfig,
-      activeMeetingTranscript,
-      activeMeetingMeta?.meetingId,
-    );
+  const runs = [...pendingMeetingRuns.entries()];
+  for (const [runId, run] of runs) {
+    await abortMeetingChatRun(run.sessionKey, runId);
   }
-  clearActiveMeeting();
-  for (const [runId, run] of [...pendingMeetingRuns.entries()]) {
+  for (const [runId, run] of runs) {
+    if (run.settled) continue;
     if (run.timeout) clearTimeout(run.timeout);
-    run.reject(new Error('会议已取消'));
+    run.settled = true;
     pendingMeetingRuns.delete(runId);
+    try {
+      run.reject(new Error('会议已取消'));
+    } catch {
+      // 这一轮可能已经结束
+    }
   }
-  if (forwardResult) {
-    broadcastMeetingEvent({ type: 'post_meeting_forward', payload: forwardResult });
+  if (!meetingBriefingRunning) {
+    clearActiveMeeting();
+    broadcastMeetingEvent({ type: 'cancelled', payload: {} });
   }
-  broadcastMeetingEvent({ type: 'cancelled', payload: {} });
   return { ok: true };
 });
 
@@ -4756,17 +4596,6 @@ ipcMain.handle('qizi-meeting:send-owner-note', async (event, payload) => {
   } catch (err) {
     return { ok: false, error: err.message || String(err) };
   }
-});
-
-ipcMain.handle('qizi-meeting:status', (event) => {
-  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
-  return {
-    ok: true,
-    snapshot: {
-      mode: 'a2a_transcript_v1',
-      running: meetingBriefingRunning,
-    },
-  };
 });
 
 ipcMain.handle('qizi-meeting:list-records', async (event) => {
@@ -4797,21 +4626,6 @@ ipcMain.handle('qizi-meeting:load-record', async (event, payload) => {
   try {
     const record = await loadFinishedMeeting(requestMeetingGateway, payload || {});
     return { ok: true, record };
-  } catch (err) {
-    return { ok: false, error: err.message || String(err) };
-  }
-});
-
-ipcMain.handle('qizi-meeting:load-history', async (event, payload) => {
-  if (!getAuthorizedMainWindow(event)) return forbiddenSenderResult();
-  const sessionKey = payload?.sessionKey || activeMeetingSessionKey;
-  const meta = payload?.meta || activeMeetingMeta;
-  if (!sessionKey || !meta) {
-    return { ok: false, error: '没有进行中的会议' };
-  }
-  try {
-    const messages = await fetchMeetingHistory(sessionKey, meta);
-    return { ok: true, sessionKey, messages };
   } catch (err) {
     return { ok: false, error: err.message || String(err) };
   }
