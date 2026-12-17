@@ -350,4 +350,72 @@ if (harness.tailCalls !== 2 || harness.doneCalls.length !== 1 || harness.doneCal
   throw new Error(`a live streaming bubble should still finish in place, got ${JSON.stringify(harness.doneCalls)}`);
 }
 
+const upgradedArchive = mergeArchiveRecords(
+  [{ who: 'me', serverId: 'id:oc-1', text: '测试', sentAtMs: 1000 }],
+  [{ who: 'me', serverId: 'id:oc-1', text: '测试', images: ['qizi-media://openclaw/?source=media%3A%2F%2Finbound%2Fa.jpg'], sentAtMs: 1000 }],
+);
+if (upgradedArchive.length !== 1 || upgradedArchive[0].images?.[0] !== 'qizi-media://openclaw/?source=media%3A%2F%2Finbound%2Fa.jpg') {
+  throw new Error(`mergeArchiveRecords should upgrade missing images: ${JSON.stringify(upgradedArchive)}`);
+}
+
+const ocHistory = historyFeature.convertHistoryMessages([
+  {
+    role: 'user',
+    content: '带图消息',
+    timestamp: 1000,
+    __openclaw: {
+      id: 'oc-msg-1',
+      media: [{ url: 'media://inbound/shot.jpg', contentType: 'image/jpeg', kind: 'image', fileName: 'shot.jpg', sizeBytes: 1200 }],
+      mediaImageLayout: { slots: [{ kind: 'offloaded', factIndex: 0 }] },
+    },
+  },
+  {
+    role: 'user',
+    content: '',
+    timestamp: 2000,
+    __openclaw: {
+      id: 'oc-msg-2',
+      media: [{ url: 'media://inbound/only.jpg', contentType: 'image/jpeg', kind: 'image', fileName: 'only.jpg', sizeBytes: 2200 }],
+      mediaImageLayout: { slots: [{ kind: 'offloaded', factIndex: 0 }] },
+    },
+  },
+  {
+    role: 'user',
+    content: '',
+    timestamp: 3000,
+    __openclaw: {
+      id: 'oc-msg-3',
+      media: [{ url: 'media://inbound/sheet.numbers', contentType: 'application/vnd.apple.pages', kind: 'document', fileName: 'sheet.numbers', sizeBytes: 3300 }],
+    },
+  },
+  {
+    role: 'user',
+    content: [
+      { type: 'text', text: '内联图' },
+      { type: 'image', source: { media_type: 'image/png', data: 'aGVsbG8=' } },
+    ],
+    timestamp: 4000,
+    __openclaw: {
+      id: 'oc-msg-4',
+      media: [{ url: 'media://inbound/dup.png', contentType: 'image/png', kind: 'image', fileName: 'dup.png', sizeBytes: 5 }],
+      mediaImageLayout: { slots: [{ kind: 'inline', factIndex: 0 }] },
+    },
+  },
+]);
+if (ocHistory.length !== 4) {
+  throw new Error(`expected 4 converted __openclaw.media rows, got ${ocHistory.length}`);
+}
+if (!String(ocHistory[0].images?.[0] || '').startsWith('qizi-media://openclaw/?')) {
+  throw new Error(`expected qizi-media URL on row 0, got ${JSON.stringify(ocHistory[0])}`);
+}
+if (!String(ocHistory[1].images?.[0] || '').startsWith('qizi-media://openclaw/?')) {
+  throw new Error(`expected image-only __openclaw.media row to survive, got ${JSON.stringify(ocHistory[1])}`);
+}
+if (ocHistory[2].files?.[0]?.name !== 'sheet.numbers' || ocHistory[2].files?.[0]?.size !== 3300) {
+  throw new Error(`expected document __openclaw.media row, got ${JSON.stringify(ocHistory[2])}`);
+}
+if (ocHistory[3].images?.length !== 1 || !String(ocHistory[3].images[0]).startsWith('data:image/png;base64,')) {
+  throw new Error(`inline image should not be duplicated by __openclaw.media, got ${JSON.stringify(ocHistory[3])}`);
+}
+
 console.log('inject progress smoke ok');

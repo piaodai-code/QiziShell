@@ -18,13 +18,36 @@ function createMessageArchiveStore(dirPath) {
   }
 
   function dedupeMessages(messages) {
-    const seen = new Set();
+    const seen = new Map();
     const out = [];
     for (const message of messages) {
       const key = userMessageKey(message);
       if (key) {
-        if (seen.has(key)) continue;
-        seen.add(key);
+        if (seen.has(key)) {
+          const idx = seen.get(key);
+          const kept = out[idx];
+          if (kept && message) {
+            const next = { ...kept };
+            let changed = false;
+            if ((!Array.isArray(next.images) || next.images.length === 0)
+              && Array.isArray(message.images) && message.images.length > 0) {
+              next.images = message.images;
+              changed = true;
+            }
+            if ((!Array.isArray(next.files) || next.files.length === 0)
+              && Array.isArray(message.files) && message.files.length > 0) {
+              next.files = message.files;
+              changed = true;
+            }
+            if (!next.serverId && message.serverId) {
+              next.serverId = message.serverId;
+              changed = true;
+            }
+            if (changed) out[idx] = next;
+          }
+          continue;
+        }
+        seen.set(key, out.length);
       }
       out.push(message);
     }

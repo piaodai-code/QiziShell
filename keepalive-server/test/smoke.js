@@ -1,8 +1,10 @@
 'use strict';
 
-// End-to-end smoke test: a real server process, a real (headless) Chrome, a fake
+// End-to-end smoke test: a real server process, a real Chrome window, a fake
 // creator backend and a fake Hermes. Takes about three minutes because it waits
 // for one scheduled keep-alive round and one crash recovery.
+// Headless Chrome on this Mac exits by itself after about 30 seconds
+// (CVDisplayLink cannot find a display), so the scheduled round never runs.
 
 const fs = require('fs');
 const net = require('net');
@@ -282,7 +284,7 @@ async function main() {
       name: '假视频号',
       entry_url: `${site.url}/platform`,
       cdp_port: cdpPort,
-      chrome_args: ['--headless=new'],
+      chrome_args: [],
       keep_alive: { interval_minutes: 1, jitter_minutes: 0 },
     });
     check(res.status === 200 && res.body.platform.lock_ttl_minutes === 10, 'platform is created with a 10 minute lock by default', res.body);

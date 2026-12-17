@@ -8,6 +8,7 @@ const steps = [
   ['lint', 'npm', ['run', 'lint']],
   ['test:meeting-relay', 'npm', ['run', 'test:meeting-relay']],
   ['test:private-channel', 'npm', ['run', 'test:private-channel']],
+  ['test:phone-server', 'npm', ['run', 'test:phone-server']],
   ['test:ops-route', 'npm', ['run', 'test:ops-route']],
   ['test:hermes-client', 'npm', ['run', 'test:hermes-client']],
   ['test:gateway-disconnect', 'npm', ['run', 'test:gateway-disconnect']],

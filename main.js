@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, ipcMain, shell, Tray, Menu, nativeImage, dialog, screen, WebContentsView } = require('electron');
+const { app, BrowserWindow, clipboard, ipcMain, protocol, shell, Tray, Menu, nativeImage, dialog, screen, WebContentsView } = require('electron');
 const { spawn } = require('child_process');
 
 const openLinksExternally = !process.argv.includes('--open-links-in-shell');
@@ -60,6 +60,20 @@ if (!app || typeof app.whenReady !== 'function') {
     '(若在 Cursor 内置终端失败，请用系统「终端.app」启动)'
   );
   process.exit(1);
+}
+
+if (typeof protocol?.registerSchemesAsPrivileged === 'function') {
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: 'qizi-media',
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        stream: true,
+      },
+    },
+  ]);
 }
 
 const crypto = require('crypto');
@@ -953,7 +967,7 @@ function gatewayHttpBase(wsUrl) {
     .replace(/\/$/, '');
 }
 
-function fetchGatewayResource(url, { headers = {}, timeoutMs = 15000 } = {}) {
+function fetchGatewayResource(url, { headers = {}, timeoutMs = 15000, maxBytes = 25 * 1024 * 1024 } = {}) {
   return new Promise((resolve, reject) => {
     let parsed;
     try {
@@ -976,11 +990,24 @@ function fetchGatewayResource(url, { headers = {}, timeoutMs = 15000 } = {}) {
       },
       (res) => {
         const chunks = [];
-        res.on('data', (chunk) => chunks.push(chunk));
+        let total = 0;
+        let overflowed = false;
+        res.on('data', (chunk) => {
+          total += chunk.length;
+          if (total > maxBytes) {
+            overflowed = true;
+            req.destroy();
+            reject(new Error('media too large'));
+            return;
+          }
+          chunks.push(chunk);
+        });
         res.on('end', () => {
+          if (overflowed) return;
           resolve({
             ok: res.statusCode >= 200 && res.statusCode < 300,
             status: res.statusCode,
+            contentType: String(res.headers['content-type'] || ''),
             body: Buffer.concat(chunks),
           });
         });
@@ -993,6 +1020,47 @@ function fetchGatewayResource(url, { headers = {}, timeoutMs = 15000 } = {}) {
     });
     req.end();
   });
+}
+
+async function handleQiziMediaProtocolRequest(request) {
+  let parsed;
+  try {
+    parsed = new URL(request.url);
+  } catch {
+    return new Response('bad request', { status: 400 });
+  }
+  if (parsed.hostname !== 'openclaw') {
+    return new Response('not found', { status: 404 });
+  }
+  const source = String(parsed.searchParams.get('source') || '').trim();
+  if (!source.startsWith('media://')) {
+    return new Response('invalid media source', { status: 400 });
+  }
+  const { wsUrl, token } = loadOpenClawConfig();
+  if (!wsUrl) {
+    return new Response('gateway unconfigured', { status: 503 });
+  }
+  const base = gatewayHttpBase(wsUrl);
+  const query = new URLSearchParams({ source });
+  const messageId = String(parsed.searchParams.get('messageId') || '').trim();
+  if (messageId) query.set('messageId', messageId);
+  const targetUrl = `${base}/__openclaw__/assistant-media?${query.toString()}`;
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  try {
+    const resp = await fetchGatewayResource(targetUrl, { headers, timeoutMs: 20000 });
+    if (!resp.ok) {
+      return new Response('media not found', { status: resp.status === 404 ? 404 : 502 });
+    }
+    return new Response(resp.body, {
+      status: 200,
+      headers: {
+        'Content-Type': resp.contentType || 'application/octet-stream',
+        'Cache-Control': 'private, max-age=86400',
+      },
+    });
+  } catch {
+    return new Response('media fetch failed', { status: 502 });
+  }
 }
 
 async function resolveAgentAvatarDataUrl(agentId, avatarValue, avatarStatus) {
@@ -2593,6 +2661,62 @@ async function ensureGatewaySessionSubscription(client) {
   }
 }
 
+function phoneChannelSyncUrl() {
+  const fromEnv = String(process.env.QIZI_PHONE_SYNC_URL || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const saved = String(loadShellSettings()?.phoneSyncUrl || '').trim();
+    if (saved) return saved;
+  } catch {
+    // 设置读不到时继续按网关主机推导
+  }
+  let wsUrl = '';
+  try {
+    wsUrl = loadOpenClawConfig().wsUrl || '';
+  } catch {
+    return '';
+  }
+  let host = '';
+  try {
+    host = new URL(wsUrl).hostname;
+  } catch {
+    return '';
+  }
+  if (!host || host === 'localhost' || host === '127.0.0.1' || host === '::1') return '';
+  return `http://${host}:8787/api/sync/channels`;
+}
+
+function readPrivateChannelByAgent() {
+  try {
+    const file = path.join(app.getPath('userData'), 'private-channel.json');
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const byAgent = parsed && typeof parsed.byAgent === 'object' && parsed.byAgent ? parsed.byAgent : null;
+    return byAgent || {};
+  } catch {
+    return {};
+  }
+}
+
+function syncPrivateChannelsToPhoneServer() {
+  const url = phoneChannelSyncUrl();
+  if (!url) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  timer.unref?.();
+  fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ byAgent: readPrivateChannelByAgent() }),
+    signal: controller.signal,
+  }).then((res) => {
+    if (!res.ok) debugEvent('phone', 'sync-channels-failed', { status: res.status });
+  }).catch((err) => {
+    debugEvent('phone', 'sync-channels-failed', { error: err?.message || String(err) });
+  }).finally(() => {
+    clearTimeout(timer);
+  });
+}
+
 function attachGatewayHandlers(client) {
   client.removeAllListeners('event');
   client.removeAllListeners('connected');
@@ -2621,6 +2745,7 @@ function attachGatewayHandlers(client) {
     warmPrivateChannelSource();
     ensureShellWarmTimer();
     ensureBackgroundRunPoll();
+    syncPrivateChannelsToPhoneServer();
     broadcastToRenderers('openclaw:gateway-status', {
       connected: true,
       reconnected: activeRuns.size > 0,
@@ -4200,6 +4325,7 @@ async function setPrivateChannelChoice(agentId, choiceId) {
       persistSessionKey(sessionKey);
       void ensureGatewaySessionSubscription(client);
     }
+    syncPrivateChannelsToPhoneServer();
     return {
       ok: true,
       agentId: id,
@@ -4578,12 +4704,32 @@ function historyArchiveIdentity(message) {
 
 function mergeHistoryArchive(base, extra) {
   const out = Array.isArray(base) ? base.slice() : [];
-  const seen = new Set(out.map(historyArchiveIdentity));
+  const seen = new Map();
+  out.forEach((item, index) => {
+    seen.set(historyArchiveIdentity(item), index);
+  });
   for (const message of Array.isArray(extra) ? extra : []) {
     if (!message || message.kind === 'tool') continue;
     const id = historyArchiveIdentity(message);
-    if (seen.has(id)) continue;
-    seen.add(id);
+    if (seen.has(id)) {
+      const idx = seen.get(id);
+      const cur = out[idx];
+      if (cur) {
+        const nextImages = (!Array.isArray(cur.images) || cur.images.length === 0)
+          && Array.isArray(message.images) && message.images.length > 0
+          ? message.images
+          : cur.images;
+        const nextFiles = (!Array.isArray(cur.files) || cur.files.length === 0)
+          && Array.isArray(message.files) && message.files.length > 0
+          ? message.files
+          : cur.files;
+        if (nextImages !== cur.images || nextFiles !== cur.files) {
+          out[idx] = { ...cur, images: nextImages, files: nextFiles };
+        }
+      }
+      continue;
+    }
+    seen.set(id, out.length);
     out.push(message);
   }
   return out;
@@ -5500,6 +5646,9 @@ ipcMain.handle('hermes:pick-files', async (event) => {
 });
 
 app.whenReady().then(() => {
+  if (typeof protocol?.handle === 'function') {
+    protocol.handle('qizi-media', handleQiziMediaProtocolRequest);
+  }
   initRuntimeDebugMode();
   initSttManager(app);
   loadAgentListCacheFromDisk();

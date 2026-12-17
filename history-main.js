@@ -33,6 +33,57 @@ function createHistoryFeature({
     return p !== 'commentary' && p !== 'thinking' && p !== 'reasoning';
   }
 
+  const OPENCLAW_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|heic|heif|avif)(?:[?#].*)?$/i;
+
+  function openClawMediaList(message) {
+    return Array.isArray(message?.__openclaw?.media) ? message.__openclaw.media : [];
+  }
+
+  function isImageOpenClawMedia(item) {
+    if (!item || typeof item !== 'object') return false;
+    const kind = String(item.kind || '').trim().toLowerCase();
+    if (kind === 'image') return true;
+    const mime = String(item.contentType || item.mimeType || '').trim().toLowerCase();
+    if (mime.startsWith('image/')) return true;
+    const nameOrUrl = String(item.fileName || item.name || item.url || '').trim();
+    return OPENCLAW_IMAGE_EXT_RE.test(nameOrUrl);
+  }
+
+  function openClawMediaClientUrl(rawUrl, message) {
+    const url = String(rawUrl || '').trim();
+    if (!url) return '';
+    if (url.startsWith('data:image/')) return url;
+    if (url.startsWith('media://')) {
+      const params = new URLSearchParams({ source: url });
+      const msgId = typeof message?.__openclaw?.id === 'string' ? message.__openclaw.id.trim() : '';
+      if (msgId) params.set('messageId', msgId);
+      return `qizi-media://openclaw/?${params.toString()}`;
+    }
+    return '';
+  }
+
+  function appendOpenClawImages(images, message) {
+    const mediaList = openClawMediaList(message);
+    if (!mediaList.length) return images;
+    const slots = Array.isArray(message?.__openclaw?.mediaImageLayout?.slots)
+      ? message.__openclaw.mediaImageLayout.slots
+      : [];
+    const offloadedIndexes = new Set(
+      slots
+        .filter((slot) => slot?.kind === 'offloaded' && typeof slot.factIndex === 'number')
+        .map((slot) => slot.factIndex),
+    );
+    const hasInline = images.length > 0;
+    const out = [...images];
+    mediaList.forEach((item, idx) => {
+      if (!isImageOpenClawMedia(item)) return;
+      if (hasInline && !offloadedIndexes.has(idx)) return;
+      const resolved = openClawMediaClientUrl(item.url, message);
+      if (resolved && !out.includes(resolved)) out.push(resolved);
+    });
+    return out;
+  }
+
   function extractMessageParts(message) {
     if (!message) return { text: '', images: [] };
     if (typeof message === 'string') {
@@ -41,7 +92,7 @@ function createHistoryFeature({
     }
     if (typeof message.content === 'string') {
       const parsed = parseImageMarkersFromText(message.content);
-      return { text: parsed.text, images: parsed.images };
+      return { text: parsed.text, images: appendOpenClawImages(parsed.images, message) };
     }
     if (Array.isArray(message.content)) {
       const images = [];
@@ -68,10 +119,10 @@ function createHistoryFeature({
       const parsed = parseImageMarkersFromText(joined);
       return {
         text: parsed.text,
-        images: [...images, ...parsed.images],
+        images: appendOpenClawImages([...images, ...parsed.images], message),
       };
     }
-    return { text: '', images: [] };
+    return { text: '', images: appendOpenClawImages([], message) };
   }
 
   function extractMessageText(message) {
@@ -86,11 +137,26 @@ function createHistoryFeature({
     const types = Array.isArray(message.MediaTypes)
       ? message.MediaTypes
       : (message.MediaType ? [message.MediaType] : []);
-    if (!paths.length) return [];
-    return paths.map((filePath, index) => ({
+    const out = paths.map((filePath, index) => ({
       name: path.basename(String(filePath)),
       mimeType: types[index] || 'application/octet-stream',
     }));
+    const seenNames = new Set(out.map((item) => item.name));
+    for (const item of openClawMediaList(message)) {
+      if (isImageOpenClawMedia(item)) continue;
+      const name = String(item.fileName || item.name || path.basename(String(item.url || '')) || '文件').trim();
+      if (!name || seenNames.has(name)) continue;
+      seenNames.add(name);
+      const mimeType = String(item.contentType || item.mimeType || 'application/octet-stream').trim();
+      const rawSize = Number(item.sizeBytes ?? item.size);
+      const size = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : undefined;
+      out.push({
+        name,
+        mimeType,
+        ...(size != null ? { size } : {}),
+      });
+    }
+    return out;
   }
 
   function normalizeHistoryRole(role) {

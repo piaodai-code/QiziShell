@@ -4,15 +4,30 @@
 
 const fs = require('node:fs');
 const http = require('node:http');
+const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
 const { WebSocketServer } = require('ws');
 const { GatewayWsClient } = require('../gateway-ws');
-const { createPrivateChannelStore } = require('../private-channel');
+const { rejectUnauthorizedForUrl } = require('../tls-policy');
+const { formatClock } = require('../message-time');
+const { createChannelSync, agentIdFromSessionKey } = require('./lib/channel-sync');
+const {
+  createArchiveStore,
+  normalizeGatewayMessages,
+  visibleMessageText,
+  looksLikeToolDump,
+  messageRole,
+  isToolMessage,
+} = require('./lib/archive-store');
+const { createMediaHandler } = require('./lib/media-handler');
+const { createPushService } = require('./lib/push-service');
+const { isArchiveHistoryPage, resolvePhoneStatic } = require('./lib/static-files');
 
 const PORT = Number(process.env.PHONE_PORT) || 8787;
 const ROOT = __dirname;
-const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const CATALOG_FRESH_MS = 60 * 1000;
+const RUNNING_STALE_MS = 10 * 60 * 1000;
 
 function settingsCandidates() {
   const home = os.homedir();
@@ -52,269 +67,6 @@ function loadGatewayConfig() {
   return { wsUrl: '', token: undefined, settingsFile: null };
 }
 
-function userDataDir(settingsFile) {
-  if (settingsFile) return path.dirname(settingsFile);
-  return path.join(os.homedir(), 'Library/Application Support/QiziShell');
-}
-
-function visibleTextBlock(block) {
-  if (!block || block.type !== 'text' || typeof block.text !== 'string') return '';
-  const phase = String(block.textSignature?.phase ?? block.phase ?? '').toLowerCase();
-  if (phase === 'commentary' || phase === 'thinking' || phase === 'reasoning') return '';
-  return block.text;
-}
-
-function roleOf(message) {
-  if (!message || typeof message !== 'object') return '';
-  return String(message.role || '').toLowerCase();
-}
-
-function textOf(message) {
-  if (!message) return '';
-  if (typeof message === 'string') return message;
-  if (typeof message.content === 'string') return message.content;
-  if (!Array.isArray(message.content)) return '';
-  return message.content.map((block) => (
-    typeof block === 'string' ? block : visibleTextBlock(block)
-  )).filter(Boolean).join('\n').trim();
-}
-
-function looksLikeToolDump(text) {
-  const raw = String(text || '').trim();
-  if (!raw || raw.length < 40) return false;
-  if (raw.includes('<<<EXTERNAL_UNTRUSTED_CONTENT')) return true;
-  if (!raw.startsWith('{')) return false;
-  try {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-    const source = parsed.externalContent?.source;
-    if (source === 'web_search' || source === 'web_fetch') return true;
-    if ('query' in parsed && Array.isArray(parsed.results)) return true;
-    if ('url' in parsed && 'fetchedAt' in parsed && ('extractMode' in parsed || typeof parsed.text === 'string')) return true;
-  } catch {
-    return false;
-  }
-  return false;
-}
-
-function imagesOf(message) {
-  if (!message || !Array.isArray(message.content)) return [];
-  const images = [];
-  for (const block of message.content) {
-    if (block?.type === 'image' && block.source?.data) {
-      const mime = block.source.media_type || 'image/png';
-      images.push(`data:${mime};base64,${block.source.data}`);
-    } else if (block?.type === 'image_url' && block.image_url?.url) {
-      images.push(block.image_url.url);
-    }
-  }
-  return images;
-}
-
-function filesOf(message) {
-  const paths = Array.isArray(message?.MediaPaths)
-    ? message.MediaPaths
-    : (message?.MediaPath ? [message.MediaPath] : []);
-  return paths.map((filePath) => ({ name: path.basename(String(filePath)) }));
-}
-
-function isTool(message) {
-  const role = String(message?.role || '').toLowerCase().replace(/[_-]/g, '');
-  return role === 'tool' || role === 'toolresult' || role === 'function';
-}
-
-function clock(message) {
-  const raw = message?.timestamp ?? message?.createdAt ?? message?.ts;
-  const ms = typeof raw === 'number' ? raw : Date.parse(raw || '');
-  if (!Number.isFinite(ms)) return '';
-  const parts = require('../message-time').localParts(ms);
-  if (!parts) return '';
-  return `${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')}`;
-}
-
-function projectMessages(list) {
-  if (!Array.isArray(list)) return [];
-  return list.flatMap((message) => {
-    if (isTool(message)) return [];
-    const role = String(message?.role || message?.who || '').toLowerCase();
-    if (role && role !== 'user' && role !== 'assistant' && role !== 'me' && role !== 'them') return [];
-    const text = textOf(message);
-    const images = imagesOf(message);
-    const files = filesOf(message);
-    if (role !== 'user' && role !== 'me' && looksLikeToolDump(text)) return [];
-    if (!text && images.length === 0 && files.length === 0) return [];
-    return [{
-      who: role === 'user' || role === 'me' ? 'me' : 'them',
-      text,
-      images,
-      files,
-      time: clock(message),
-    }];
-  });
-}
-
-function agentView(agent, sessionKey) {
-  const identity = agent?.identity || {};
-  const name = identity.name || agent?.name || agent?.id || '';
-  const avatar = identity.avatarUrl || identity.avatar || '';
-  return {
-    id: agent.id,
-    name,
-    emoji: identity.emoji || agent?.emoji || '',
-    avatar: typeof avatar === 'string' ? avatar : '',
-    sessionKey,
-  };
-}
-
-function attachmentFromDataUrl(item, index) {
-  const match = /^data:([^;]+);base64,(.+)$/i.exec(item?.dataUrl || '');
-  if (!match) return null;
-  const base64 = match[2].replace(/\s+/g, '');
-  if (Buffer.byteLength(base64, 'base64') > MAX_ATTACHMENT_BYTES) {
-    throw new Error(`${item.name || '文件'} 超过 20MB`);
-  }
-  const mimeType = (item.mimeType || match[1] || 'application/octet-stream').toLowerCase();
-  const isImage = item.kind === 'image' || mimeType.startsWith('image/');
-  return {
-    type: isImage ? 'image' : 'file',
-    mimeType,
-    fileName: item.name || `${isImage ? 'image' : 'file'}-${index + 1}`,
-    content: base64,
-  };
-}
-
-const config = loadGatewayConfig();
-const channels = createPrivateChannelStore(path.join(userDataDir(config.settingsFile), 'private-channel.json'));
-const client = config.wsUrl
-  ? new GatewayWsClient({
-    url: config.wsUrl,
-    token: config.token,
-    clientDisplayName: 'QiziShell Phone',
-    clientVersion: '0.3.5',
-  })
-  : null;
-
-let mainKey = 'main';
-const sockets = new Set();
-
-function broadcast(payload) {
-  const raw = JSON.stringify(payload);
-  for (const socket of sockets) {
-    if (socket.readyState !== 1) continue;
-    try { socket.send(raw); }
-    catch { sockets.delete(socket); }
-  }
-}
-
-let webpush = null;
-try {
-  webpush = require('web-push');
-} catch (err) {
-  console.warn('[phone] web-push 没装好，系统提醒不可用');
-}
-
-const pushDir = path.join(__dirname, '..');
-const vapidPath = path.join(pushDir, 'vapid.json');
-const subsPath = path.join(pushDir, 'push-subscriptions.json');
-let knownAgents = [];
-const pushedRuns = new Map();
-
-function loadVapid() {
-  if (!webpush) return null;
-  const saved = readJson(vapidPath);
-  if (saved?.publicKey && saved?.privateKey) return saved;
-  const generated = webpush.generateVAPIDKeys();
-  fs.writeFileSync(vapidPath, JSON.stringify(generated), { mode: 0o600 });
-  try { fs.chmodSync(vapidPath, 0o600); } catch { /* mode already set */ }
-  return generated;
-}
-
-const vapid = loadVapid();
-if (webpush && vapid) {
-  webpush.setVapidDetails('mailto:phone@qizi.local', vapid.publicKey, vapid.privateKey);
-}
-
-function loadSubs() {
-  const saved = readJson(subsPath);
-  return Array.isArray(saved) ? saved : [];
-}
-
-function saveSubs(list) {
-  fs.writeFileSync(subsPath, JSON.stringify(list), { mode: 0o600 });
-  try { fs.chmodSync(subsPath, 0o600); } catch { /* mode already set */ }
-}
-
-function rememberSubscription(sub) {
-  const list = loadSubs().filter((item) => item.endpoint !== sub.endpoint);
-  list.push(sub);
-  saveSubs(list);
-}
-
-function subscriptionOf(body) {
-  const endpoint = typeof body?.endpoint === 'string' ? body.endpoint : '';
-  const p256dh = body?.keys?.p256dh;
-  const auth = body?.keys?.auth;
-  if (!endpoint.startsWith('https://') || typeof p256dh !== 'string' || typeof auth !== 'string') return null;
-  return { endpoint, keys: { p256dh, auth } };
-}
-
-function titleForSession(sessionKey) {
-  const agent = knownAgents.find((item) => item.sessionKey === sessionKey);
-  if (agent?.name) return agent.name;
-  const parts = String(sessionKey || '').split(':');
-  if (parts[0] === 'agent' && parts[1]) return parts[1];
-  return 'QiziShell';
-}
-
-function notifyPush(sessionKey, runId, text) {
-  if (!webpush || !vapid) return;
-  const body = String(text || '').replace(/\s+/g, ' ').trim();
-  if (!body) return;
-  const token = `${sessionKey}:${runId || body.slice(0, 80)}`;
-  if (pushedRuns.has(token)) return;
-  const now = Date.now();
-  pushedRuns.set(token, now);
-  if (pushedRuns.size > 200) {
-    for (const [id, at] of pushedRuns) {
-      if (now - at > 2 * 60 * 60 * 1000) pushedRuns.delete(id);
-    }
-  }
-  void sendPush({
-    title: titleForSession(sessionKey),
-    body: body.slice(0, 140),
-    tag: sessionKey || 'qizi',
-  });
-}
-
-async function sendPush(payload, only) {
-  if (!webpush || !vapid) return;
-  const subs = only ? [only] : loadSubs();
-  const raw = JSON.stringify(payload);
-  const kept = only ? null : [];
-  for (const sub of subs) {
-    try {
-      await webpush.sendNotification(sub, raw, { TTL: 60 * 60, urgency: 'high' });
-      if (kept) kept.push(sub);
-    } catch (err) {
-      const status = err?.statusCode;
-      if (status === 404 || status === 410) continue;
-      console.warn('[phone] push failed:', status || err.message);
-      if (kept) kept.push(sub);
-    }
-  }
-  if (kept && kept.length !== subs.length) saveSubs(kept);
-}
-
-async function watchAllAgents() {
-  if (!client) return;
-  try {
-    const listed = await listAgents();
-    knownAgents = listed.agents || [];
-  } catch (err) {
-    console.warn('[phone] watch agents failed:', err.message);
-  }
-}
-
 function commandOf(args) {
   if (typeof args === 'string') return args.trim();
   if (!args || typeof args !== 'object') return '';
@@ -345,10 +97,159 @@ function toolNotice(payload) {
   };
 }
 
+function toClientMessage(row) {
+  const media = Array.isArray(row.media) ? row.media : [];
+  return {
+    id: row.id,
+    who: row.who,
+    text: row.text || '',
+    time: row.ts ? formatClock(row.ts) : '',
+    ts: row.ts || 0,
+    images: media.filter((item) => item.kind === 'image' && item.url).map((item) => item.url),
+    files: media.filter((item) => item.kind !== 'image').map((item) => ({
+      name: item.name || '文件',
+      url: item.url || '',
+      mimeType: item.mimeType || '',
+    })),
+    media,
+  };
+}
+
+const config = loadGatewayConfig();
+const channelSync = createChannelSync();
+const archive = createArchiveStore();
+const media = createMediaHandler();
+const client = config.wsUrl
+  ? new GatewayWsClient({
+    url: config.wsUrl,
+    token: config.token,
+    clientDisplayName: 'QiziShell Phone',
+    clientVersion: '0.3.17',
+  })
+  : null;
+
+let mainKey = 'main';
+let knownAgents = [];
+let catalogCache = { at: 0, source: null };
+const runningSessions = new Map();
+const activeRuns = new Map();
+const sockets = new Set();
 const watchedSessions = new Set();
 
+function pruneStaleRunning(now = Date.now()) {
+  let pruned = false;
+  for (const [sessionKey, at] of runningSessions) {
+    if (now - at > RUNNING_STALE_MS) {
+      runningSessions.delete(sessionKey);
+      activeRuns.delete(sessionKey);
+      pruned = true;
+    }
+  }
+  return pruned;
+}
+
+function runningSessionKeys() {
+  pruneStaleRunning();
+  return [...runningSessions.keys()];
+}
+
+function markSessionRunning(sessionKey, runId) {
+  if (!sessionKey) return;
+  runningSessions.set(sessionKey, Date.now());
+  if (runId) activeRuns.set(sessionKey, runId);
+}
+
+function clearSessionRunning(sessionKey) {
+  if (!sessionKey) return;
+  runningSessions.delete(sessionKey);
+  activeRuns.delete(sessionKey);
+}
+
+function clearAllRunning() {
+  if (runningSessions.size === 0 && activeRuns.size === 0) return;
+  runningSessions.clear();
+  activeRuns.clear();
+  broadcast({ type: 'running', sessionKeys: [] });
+}
+
+function broadcast(payload) {
+  const raw = JSON.stringify(payload);
+  for (const socket of sockets) {
+    if (socket.readyState !== 1) continue;
+    try { socket.send(raw); }
+    catch { sockets.delete(socket); }
+  }
+}
+
+const push = createPushService({
+  dir: path.join(__dirname, '..'),
+  titleFor(sessionKey) {
+    const agent = knownAgents.find((item) => item.sessionKey === sessionKey);
+    if (agent?.name) return agent.name;
+    return agentIdFromSessionKey(sessionKey) || 'QiziShell';
+  },
+});
+
+function agentView(agent, sessionKey, latest) {
+  const identity = agent?.identity || {};
+  const name = identity.name || agent?.name || agent?.id || '';
+  const avatar = identity.avatarUrl || identity.avatar || '';
+  return {
+    id: agent.id,
+    name,
+    emoji: identity.emoji || agent?.emoji || '',
+    avatar: typeof avatar === 'string' ? avatar : '',
+    sessionKey,
+    lastText: latest?.text || '',
+    lastTs: latest?.ts || 0,
+    running: runningSessions.has(sessionKey),
+  };
+}
+
+async function loadGatewayCatalog(force) {
+  if (!client) return catalogCache.source;
+  const fresh = catalogCache.source && Date.now() - catalogCache.at < CATALOG_FRESH_MS;
+  if (fresh && !force) return catalogCache.source;
+  try {
+    await client.waitForConnect();
+    const [status, cfg, listed] = await Promise.all([
+      client.request('channels.status', { probe: false }),
+      client.request('config.get', {}),
+      client.request('sessions.list', {
+        limit: 500,
+        includeGlobal: true,
+        includeUnknown: true,
+      }).catch(() => ({ sessions: [] })),
+    ]);
+    const body = cfg?.config || {};
+    catalogCache = {
+      at: Date.now(),
+      source: {
+        dmScope: body.session?.dmScope,
+        bindings: Array.isArray(body.bindings) ? body.bindings : [],
+        channelStatus: status || {},
+        sessions: Array.isArray(listed?.sessions) ? listed.sessions : [],
+        defaultAgentId: 'main',
+        mainKey,
+      },
+    };
+  } catch (err) {
+    console.warn('[phone] channel catalog failed:', err.message);
+  }
+  return catalogCache.source;
+}
+
+async function sessionKeyFor(agentId) {
+  const catalog = await loadGatewayCatalog(false);
+  if (catalog) catalog.mainKey = mainKey;
+  return channelSync.resolveForAgent(agentId || 'main', {
+    mainKey,
+    gatewayCatalog: catalog,
+  });
+}
+
 async function watchSession(sessionKey) {
-  if (!sessionKey || watchedSessions.has(sessionKey)) return;
+  if (!client || !sessionKey || watchedSessions.has(sessionKey)) return;
   watchedSessions.add(sessionKey);
   try {
     await client.request('sessions.messages.subscribe', { key: sessionKey });
@@ -358,8 +259,82 @@ async function watchSession(sessionKey) {
   }
 }
 
+async function materializeRows(rows) {
+  const ready = [];
+  for (const row of rows) {
+    ready.push({
+      ...row,
+      media: await media.materializePlaceholders(row.media),
+    });
+  }
+  return ready;
+}
+
+async function archiveRows(sessionKey, agentId, rows) {
+  if (!rows.length) return;
+  const ready = await materializeRows(rows);
+  archive.upsertMessages(sessionKey, agentId || agentIdFromSessionKey(sessionKey) || 'main', ready);
+}
+
+async function archiveChatPayload(payload, fallbackText) {
+  const sessionKey = String(payload?.sessionKey || '').trim();
+  if (!sessionKey) return;
+  let rows = payload?.message ? normalizeGatewayMessages([payload.message], { source: 'live' }) : [];
+  if (!rows.length) {
+    const text = String(fallbackText || '').trim();
+    const role = messageRole(payload?.message);
+    if (!text || role === 'user' || role === 'me' || isToolMessage(payload?.message) || looksLikeToolDump(text)) return;
+    rows = [{
+      who: 'them',
+      role: 'assistant',
+      runId: payload.runId == null ? '' : String(payload.runId),
+      text,
+      media: [],
+      ts: Date.now(),
+      source: 'live',
+    }];
+  }
+  await archiveRows(sessionKey, agentIdFromSessionKey(sessionKey), rows);
+}
+
+async function listAgents() {
+  const result = await client.request('agents.list', {});
+  mainKey = result?.mainKey || 'main';
+  const catalog = await loadGatewayCatalog(false);
+  if (catalog) {
+    catalog.mainKey = mainKey;
+    catalog.defaultAgentId = result?.defaultId || catalog.defaultAgentId || 'main';
+  }
+  const agents = [];
+  for (const agent of Array.isArray(result?.agents) ? result.agents : []) {
+    const sessionKey = channelSync.resolveForAgent(agent.id, { mainKey, gatewayCatalog: catalog });
+    agents.push({ agent, sessionKey });
+    watchSession(sessionKey);
+  }
+  pruneStaleRunning();
+  const latest = archive.getLatestBySession(agents.map((item) => item.sessionKey));
+  return {
+    agents: agents.map((item) => agentView(item.agent, item.sessionKey, latest[item.sessionKey])),
+    agentId: result?.defaultId || agents[0]?.agent?.id || 'main',
+  };
+}
+
+async function watchAllAgents() {
+  if (!client) return;
+  try {
+    const listed = await listAgents();
+    knownAgents = listed.agents || [];
+  } catch (err) {
+    console.warn('[phone] watch agents failed:', err.message);
+  }
+}
+
 if (client) {
+  client.on('close', () => {
+    clearAllRunning();
+  });
   client.on('connected', () => {
+    clearAllRunning();
     const keys = [...watchedSessions];
     watchedSessions.clear();
     client.request('sessions.subscribe', { limit: 60, ownerFirst: true }).catch((err) => {
@@ -372,56 +347,65 @@ if (client) {
   client.on('event', (frame) => {
     if (frame.event === 'chat') {
       const payload = frame.payload || {};
-      const snapshot = textOf(payload.message);
+      const snapshot = visibleMessageText(payload.message);
       const text = snapshot || (typeof payload.deltaText === 'string' ? payload.deltaText : '');
       const state = payload.state || '';
-      const role = roleOf(payload.message);
-      if ((state === 'final' || state === 'error') && role !== 'user' && role !== 'tool') {
-        notifyPush(payload.sessionKey || '', payload.runId == null ? '' : String(payload.runId), text);
+      const role = messageRole(payload.message);
+      const sessionKey = payload.sessionKey || '';
+      const runId = payload.runId == null ? '' : String(payload.runId);
+      if (sessionKey && role !== 'user' && state && state !== 'final' && state !== 'error' && state !== 'aborted') {
+        markSessionRunning(sessionKey, runId);
+      }
+      if (state === 'final' || state === 'error' || state === 'aborted') {
+        clearSessionRunning(sessionKey);
+      }
+      if ((state === 'final' || state === 'error') && role !== 'user' && role !== 'tool' && text && !looksLikeToolDump(text)) {
+        push.notifyPush({
+          sessionKey,
+          agentId: agentIdFromSessionKey(sessionKey),
+          runId,
+          text,
+        });
       }
       broadcast({
         type: 'chat',
-        sessionKey: payload.sessionKey || '',
-        runId: payload.runId == null ? '' : String(payload.runId),
+        sessionKey,
+        agentId: agentIdFromSessionKey(sessionKey),
+        runId,
         role,
         state,
         text,
         snapshot: Boolean(snapshot),
       });
+      if (state === 'final' || state === 'error') {
+        archiveChatPayload(payload, text).catch((err) => {
+          console.warn('[phone] archive chat failed:', err.message);
+        });
+      }
       return;
     }
     if (frame.event !== 'agent' && frame.event !== 'session.tool') return;
     const payload = frame.payload || {};
     if (payload.stream === 'tool') {
-      broadcast({ type: 'tool', ...toolNotice(payload) });
+      const notice = toolNotice(payload);
+      if (notice.sessionKey && notice.phase !== 'result') markSessionRunning(notice.sessionKey, notice.runId);
+      if (notice.sessionKey && notice.phase === 'result') runningSessions.delete(notice.sessionKey);
+      broadcast({ type: 'tool', ...notice });
       return;
     }
     if (payload.stream === 'lifecycle') {
       const phase = payload.data?.phase;
-      if (phase !== 'end' && phase !== 'error') return;
+      if (phase !== 'end' && phase !== 'error' && phase !== 'aborted') return;
+      clearSessionRunning(payload.sessionKey);
       broadcast({
         type: 'lifecycle',
         sessionKey: payload.sessionKey || '',
+        agentId: agentIdFromSessionKey(payload.sessionKey || ''),
         runId: payload.runId || '',
         phase,
       });
     }
   });
-  client.start();
-}
-
-function sessionKeyFor(agentId) {
-  return channels.shellSessionKey(agentId || 'main', mainKey);
-}
-
-async function listAgents() {
-  const result = await client.request('agents.list', {});
-  mainKey = result?.mainKey || 'main';
-  const agents = (Array.isArray(result?.agents) ? result.agents : []).map((agent) => (
-    agentView(agent, sessionKeyFor(agent.id))
-  ));
-  for (const agent of agents) watchSession(agent.sessionKey);
-  return { agents, agentId: result?.defaultId || agents[0]?.id || 'main' };
 }
 
 function readBody(req) {
@@ -430,7 +414,7 @@ function readBody(req) {
     let size = 0;
     req.on('data', (chunk) => {
       size += chunk.length;
-      if (size > 25 * 1024 * 1024) {
+      if (size > 32 * 1024 * 1024) {
         reject(new Error('附件太大'));
         req.destroy();
         return;
@@ -456,6 +440,16 @@ function sendJson(res, status, body) {
   res.end(raw);
 }
 
+function sendBinary(res, file) {
+  res.writeHead(200, {
+    'Content-Type': file.mimeType || 'application/octet-stream',
+    'Content-Length': file.size,
+    'Content-Disposition': file.contentDisposition,
+    'Cache-Control': file.cacheControl,
+  });
+  file.stream().pipe(res);
+}
+
 const TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
@@ -475,25 +469,159 @@ async function requireGateway() {
   await client.waitForConnect();
 }
 
+async function storedAttachment(item, index) {
+  const match = /^data:([^;]+);base64,(.+)$/i.exec(item?.dataUrl || '');
+  if (!match) return null;
+  const mimeType = (item.mimeType || match[1] || 'application/octet-stream').toLowerCase();
+  const kind = item.kind === 'image' || mimeType.startsWith('image/') ? 'image' : 'file';
+  const saved = await media.saveMedia({
+    buffer: Buffer.from(match[2].replace(/\s+/g, ''), 'base64'),
+    mimeType,
+    fileName: item.name || `${kind}-${index + 1}`,
+    kind,
+  });
+  return {
+    media: {
+      id: saved.id,
+      kind: saved.kind,
+      name: saved.name,
+      mimeType: saved.mimeType,
+      size: saved.size,
+      url: saved.url,
+    },
+    gateway: {
+      type: saved.kind === 'image' ? 'image' : 'file',
+      mimeType: saved.mimeType,
+      fileName: saved.name,
+      content: saved.contentBase64,
+    },
+  };
+}
+
+function gatewayHttpBase() {
+  return String(config.wsUrl || '')
+    .replace(/^wss:\/\//i, 'https://')
+    .replace(/^ws:\/\//i, 'http://')
+    .replace(/\/+$/, '');
+}
+
+function sanitizeGatewayDisposition(mimeType, nameParam, source) {
+  const mime = String(mimeType || '').toLowerCase();
+  const isImage = mime.startsWith('image/');
+  const rawName = path.basename(String(nameParam || source || (isImage ? 'image' : 'file')))
+    .replace(/[\r\n"]/g, '')
+    .trim() || (isImage ? 'image' : 'file');
+  const ascii = rawName.replace(/[^\x20-\x7e]/g, '_') || (isImage ? 'image' : 'file');
+  const encoded = encodeURIComponent(rawName);
+  const type = isImage ? 'inline' : 'attachment';
+  return `${type}; filename="${ascii}"; filename*=UTF-8''${encoded}`;
+}
+
+function proxyGatewayMedia(res, url) {
+  const source = String(url.searchParams.get('source') || '').trim();
+  if (!source.startsWith('media://')) {
+    sendJson(res, 400, { ok: false, error: '媒体来源无效' });
+    return;
+  }
+  const base = gatewayHttpBase();
+  if (!base) {
+    sendJson(res, 503, { ok: false, error: '网关未配置' });
+    return;
+  }
+  const targetUrl = `${base}/__openclaw__/assistant-media?${new URLSearchParams({ source }).toString()}`;
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    sendJson(res, 400, { ok: false, error: '网关地址无效' });
+    return;
+  }
+  const mod = parsed.protocol === 'https:' ? https : http;
+  const headers = config.token ? { Authorization: `Bearer ${config.token}` } : {};
+  const upstream = mod.request(
+    {
+      protocol: parsed.protocol,
+      hostname: parsed.hostname,
+      port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+      path: `${parsed.pathname}${parsed.search}`,
+      method: 'GET',
+      headers,
+      timeout: 20_000,
+      ...(parsed.protocol === 'https:' ? { rejectUnauthorized: rejectUnauthorizedForUrl(targetUrl) } : {}),
+    },
+    (up) => {
+      if (up.statusCode < 200 || up.statusCode >= 300) {
+        up.resume();
+        const status = up.statusCode === 404 ? 404 : 502;
+        sendJson(res, status, { ok: false, error: '读取网关媒体失败' });
+        return;
+      }
+      const contentType = String(up.headers['content-type'] || 'application/octet-stream');
+      const headersOut = {
+        'Content-Type': contentType,
+        'Cache-Control': 'private, max-age=86400',
+        'Content-Disposition': sanitizeGatewayDisposition(contentType, url.searchParams.get('name'), source),
+      };
+      if (up.headers['content-length']) {
+        headersOut['Content-Length'] = up.headers['content-length'];
+      }
+      res.writeHead(200, headersOut);
+      up.pipe(res);
+    },
+  );
+  upstream.on('timeout', () => {
+    upstream.destroy();
+    if (!res.headersSent) sendJson(res, 504, { ok: false, error: '网关媒体超时' });
+  });
+  upstream.on('error', () => {
+    if (!res.headersSent) sendJson(res, 502, { ok: false, error: '连不上网关媒体' });
+  });
+  upstream.end();
+}
+
 async function handleApi(req, res, url) {
+  if (req.method === 'GET' && url.pathname === '/api/health') {
+    sendJson(res, 200, {
+      ok: true,
+      connected: client?.connected === true,
+      agentCount: knownAgents.length,
+    });
+    return;
+  }
   if (req.method === 'GET' && url.pathname === '/api/push/key') {
-    if (!vapid) {
+    if (!push.ready) {
       sendJson(res, 500, { ok: false, error: '推送还没准备好' });
       return;
     }
-    sendJson(res, 200, { ok: true, publicKey: vapid.publicKey });
+    sendJson(res, 200, { ok: true, publicKey: push.publicKey });
     return;
   }
   if (req.method === 'POST' && url.pathname === '/api/push/subscribe') {
     const body = await readBody(req);
-    const sub = subscriptionOf(body);
+    const sub = push.subscriptionOf(body);
     if (!sub) {
       sendJson(res, 400, { ok: false, error: '订阅无效' });
       return;
     }
-    rememberSubscription(sub);
+    push.rememberSubscription(sub);
     sendJson(res, 200, { ok: true });
-    void sendPush({ title: 'QiziShell', body: '提醒已开启', tag: 'push-on' }, sub);
+    void push.sendPush({ title: 'QiziShell', body: '提醒已开启', tag: 'push-on', agentId: '' }, sub);
+    return;
+  }
+  if (req.method === 'GET' && url.pathname === '/api/media/gateway') {
+    proxyGatewayMedia(res, url);
+    return;
+  }
+  const mediaId = url.pathname.startsWith('/api/media/')
+    ? decodeURIComponent(url.pathname.slice('/api/media/'.length))
+    : '';
+  if (req.method === 'GET' && mediaId) {
+    try {
+      sendBinary(res, media.getMedia(mediaId));
+    } catch (err) {
+      const status = err.code === 'NOT_FOUND' ? 404 : 400;
+      sendJson(res, status, { ok: false, error: err.message || '找不到这个文件' });
+    }
     return;
   }
   if (req.method === 'GET' && url.pathname === '/api/agents') {
@@ -513,14 +641,37 @@ async function handleApi(req, res, url) {
   }
   if (req.method === 'GET' && url.pathname === '/api/history') {
     const agentId = url.searchParams.get('agent') || 'main';
-    await requireGateway();
-    const sessionKey = sessionKeyFor(agentId);
-    await watchSession(sessionKey);
-    const result = await client.request('chat.history', { sessionKey, limit: 200 });
+    const paging = isArchiveHistoryPage(url.searchParams);
+    const sessionKey = paging
+      ? channelSync.resolveForAgent(agentId, { mainKey, gatewayCatalog: catalogCache.source })
+      : await sessionKeyFor(agentId);
+    if (!paging && client) {
+      try {
+        await client.waitForConnect();
+        await watchSession(sessionKey);
+        const result = await client.request('chat.history', { sessionKey, limit: 200 });
+        const rows = normalizeGatewayMessages(result?.messages);
+        await archiveRows(sessionKey, agentId, rows);
+      } catch (err) {
+        const cached = archive.listPage(sessionKey, { limit: 1 });
+        if (!cached.messages.length) throw err;
+        console.warn('[phone] history fetch failed:', err.message);
+      }
+    }
+    const page = archive.listPage(sessionKey, {
+      beforeTs: url.searchParams.get('before'),
+      limit: url.searchParams.get('limit'),
+    });
+    if (!client && page.messages.length === 0) {
+      sendJson(res, 500, { ok: false, error: '这台电脑还没配好 OpenClaw 网关地址' });
+      return;
+    }
     sendJson(res, 200, {
       ok: true,
       sessionKey,
-      messages: projectMessages(result?.messages),
+      messages: page.messages.map(toClientMessage),
+      hasMore: page.hasMore,
+      nextBeforeTs: page.nextBeforeTs,
     });
     return;
   }
@@ -532,22 +683,83 @@ async function handleApi(req, res, url) {
       sendJson(res, 400, { ok: false, error: '没有要发的内容' });
       return;
     }
-    await requireGateway();
-    const attachments = [];
-    for (const [index, item] of rawAttachments.entries()) {
-      const attachment = attachmentFromDataUrl(item, index);
-      if (attachment) attachments.push(attachment);
+    const stored = [];
+    try {
+      for (const [index, item] of rawAttachments.entries()) {
+        const attachment = await storedAttachment(item, index);
+        if (attachment) stored.push(attachment);
+      }
+    } catch (err) {
+      const status = err.code === 'TOO_LARGE' ? 400 : 500;
+      sendJson(res, status, { ok: false, error: err.message || '附件处理失败' });
+      return;
     }
-    const sessionKey = sessionKeyFor(body.agentId || 'main');
+    if (!text && stored.length === 0) {
+      sendJson(res, 400, { ok: false, error: '没有要发的内容' });
+      return;
+    }
+    await requireGateway();
+    const agentId = body.agentId || 'main';
+    const sessionKey = await sessionKeyFor(agentId);
     await watchSession(sessionKey);
+    const ts = Date.now();
+    archive.upsertMessages(sessionKey, agentId, [{
+      who: 'me',
+      role: 'user',
+      text,
+      media: stored.map((item) => item.media),
+      ts,
+      source: 'live',
+    }]);
     await client.request('chat.send', {
       sessionKey,
       message: text,
-      idempotencyKey: `qizi-phone-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      attachments: attachments.length ? attachments : undefined,
-      ...channels.sendFieldsForSession(sessionKey),
+      idempotencyKey: `qizi-phone-${ts}-${Math.random().toString(36).slice(2, 8)}`,
+      attachments: stored.length ? stored.map((item) => item.gateway) : undefined,
+      ...channelSync.sendFieldsForSession(sessionKey),
     });
     sendJson(res, 200, { ok: true });
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/abort') {
+    const body = await readBody(req);
+    await requireGateway();
+    const agentId = body.agentId || 'main';
+    const sessionKey = await sessionKeyFor(agentId);
+    const runId = activeRuns.get(sessionKey) || '';
+    await client.request('chat.abort', runId ? { sessionKey, runId } : { sessionKey });
+    clearSessionRunning(sessionKey);
+    broadcast({
+      type: 'chat',
+      sessionKey,
+      agentId,
+      runId,
+      role: '',
+      state: 'aborted',
+      text: '',
+      snapshot: false,
+    });
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/sync/channels') {
+    const body = await readBody(req);
+    let saved;
+    try {
+      saved = channelSync.updateFromMac(body?.byAgent);
+    } catch (err) {
+      sendJson(res, 400, { ok: false, error: err.message || '通道无效' });
+      return;
+    }
+    for (const agent of knownAgents) {
+      const sessionKey = channelSync.resolveForAgent(agent.id, {
+        mainKey,
+        gatewayCatalog: catalogCache.source,
+      });
+      agent.sessionKey = sessionKey;
+      watchSession(sessionKey);
+    }
+    sendJson(res, 200, { ok: true, agents: Object.keys(saved) });
     return;
   }
   sendJson(res, 404, { ok: false, error: '没有这个接口' });
@@ -561,15 +773,8 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
-  const ext = path.extname(url.pathname);
-  const fileName = !ext || url.pathname === '/' ? 'index.html' : path.basename(url.pathname);
-  const filePath = VENDOR[fileName] || path.join(ROOT, fileName);
-  if (!filePath.startsWith(ROOT) && !VENDOR[fileName]) {
-    res.writeHead(404);
-    res.end('not found');
-    return;
-  }
-  if (!fs.existsSync(filePath)) {
+  const filePath = resolvePhoneStatic(ROOT, VENDOR, url.pathname);
+  if (!filePath || !fs.existsSync(filePath)) {
     res.writeHead(404);
     res.end('not found');
     return;
@@ -587,12 +792,28 @@ socketsServer.on('connection', (socket) => {
   socket._socket?.setKeepAlive?.(true, 15_000);
   socket.on('close', () => sockets.delete(socket));
   socket.on('error', () => sockets.delete(socket));
+  try {
+    socket.send(JSON.stringify({ type: 'running', sessionKeys: runningSessionKeys() }));
+  } catch {
+    sockets.delete(socket);
+  }
 });
 setInterval(() => {
+  if (pruneStaleRunning()) broadcast({ type: 'running', sessionKeys: [...runningSessions.keys()] });
   broadcast({ type: 'ping' });
 }, 15_000).unref?.();
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`QiziShell phone  http://127.0.0.1:${PORT}`);
-  if (!config.wsUrl) console.log('还没找到网关地址。桌面版设置里填好后，重新运行这一条。');
-});
+if (require.main === module) {
+  if (client) client.start();
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`QiziShell phone  http://127.0.0.1:${PORT}`);
+    if (!config.wsUrl) console.log('还没找到网关地址。桌面版设置里填好后，重新运行这一条。');
+  });
+}
+
+module.exports = {
+  server,
+  archive,
+  channelSync,
+  media,
+};

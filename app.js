@@ -3765,10 +3765,33 @@ function rememberLiveSessionSnapshot(sessionKey, list) {
 }
 
 function mergeArchiveRecords(baseMessages, extraMessages) {
-  const base = Array.isArray(baseMessages) ? baseMessages.slice() : [];
+  const base = Array.isArray(baseMessages) ? baseMessages.map((item) => (item ? { ...item } : item)) : [];
   for (const msg of Array.isArray(extraMessages) ? extraMessages : []) {
     if (!msg) continue;
-    if (!isKnownInHistory(msg, base)) base.push(msg);
+    let matchedIndex = -1;
+    for (let i = 0; i < base.length; i += 1) {
+      if (historyMessagesMatch(base[i], msg)) {
+        matchedIndex = i;
+        break;
+      }
+    }
+    if (matchedIndex < 0) {
+      base.push(msg);
+      continue;
+    }
+    const existing = base[matchedIndex];
+    if ((!Array.isArray(existing.images) || existing.images.length === 0)
+      && Array.isArray(msg.images) && msg.images.length > 0) {
+      existing.images = msg.images;
+    }
+    if ((!Array.isArray(existing.files) || existing.files.length === 0)
+      && Array.isArray(msg.files) && msg.files.length > 0) {
+      existing.files = msg.files;
+    }
+    if (!existing.serverId && msg.serverId) existing.serverId = msg.serverId;
+    if (existing.sentAtMs == null && msg.sentAtMs != null) existing.sentAtMs = msg.sentAtMs;
+    if (!existing.sentTime && msg.sentTime) existing.sentTime = msg.sentTime;
+    if (!existing.time && msg.time) existing.time = msg.time;
   }
   return finalizeHistoryMessages(base);
 }
@@ -3883,10 +3906,29 @@ function claimPendingUserForServerMessage(base, incoming) {
 /** 刚发出的气泡还没有编号。停止后历史补页会按编号再追加一条，时间戳又经常对不上。 */
 function absorbServerMessages(localMessages, serverMessages) {
   const base = Array.isArray(localMessages) ? localMessages.map((message) => ({ ...message })) : [];
-  const have = new Set(base.map((message) => message.serverId).filter(Boolean));
-  const added = (Array.isArray(serverMessages) ? serverMessages : []).filter((message) => (
-    message?.serverId && !have.has(message.serverId)
-  ));
+  const have = new Map();
+  base.forEach((message, index) => {
+    if (message?.serverId && !have.has(message.serverId)) have.set(message.serverId, index);
+  });
+  const added = [];
+  for (const incoming of Array.isArray(serverMessages) ? serverMessages : []) {
+    if (!incoming?.serverId) continue;
+    if (have.has(incoming.serverId)) {
+      const existing = base[have.get(incoming.serverId)];
+      if (existing) {
+        if ((!Array.isArray(existing.images) || existing.images.length === 0)
+          && Array.isArray(incoming.images) && incoming.images.length > 0) {
+          existing.images = incoming.images;
+        }
+        if ((!Array.isArray(existing.files) || existing.files.length === 0)
+          && Array.isArray(incoming.files) && incoming.files.length > 0) {
+          existing.files = incoming.files;
+        }
+      }
+      continue;
+    }
+    added.push(incoming);
+  }
   if (!added.length) return finalizeHistoryMessages(base);
   const extra = [];
   for (const incoming of added) {
@@ -3895,10 +3937,18 @@ function absorbServerMessages(localMessages, serverMessages) {
       const local = base[claim];
       local.serverId = incoming.serverId;
       local.pendingSend = false;
+      if ((!Array.isArray(local.images) || local.images.length === 0)
+        && Array.isArray(incoming.images) && incoming.images.length > 0) {
+        local.images = incoming.images;
+      }
+      if ((!Array.isArray(local.files) || local.files.length === 0)
+        && Array.isArray(incoming.files) && incoming.files.length > 0) {
+        local.files = incoming.files;
+      }
       if (incoming.sentAtMs != null) local.sentAtMs = incoming.sentAtMs;
       if (incoming.sentTime) local.sentTime = incoming.sentTime;
       if (incoming.time) local.time = incoming.time;
-      have.add(incoming.serverId);
+      have.set(incoming.serverId, claim);
       continue;
     }
     extra.push(incoming);

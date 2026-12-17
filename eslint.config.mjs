@@ -38,7 +38,6 @@ const rendererFiles = [
   'meeting-ui.js',
   'meeting-view.js',
   'message-view.js',
-  'phone/phone.js',
   'token.js',
   'tool-stream.js',
   'update.js',
@@ -108,6 +107,13 @@ export default [
     languageOptions: {
       sourceType: 'script',
       globals: globals.serviceworker,
+    },
+  },
+  {
+    files: ['phone/ui/**/*.js'],
+    languageOptions: {
+      sourceType: 'module',
+      globals: globals.browser,
     },
   },
   {
