@@ -58,6 +58,7 @@ class Hub {
     this.ticking = true;
     try {
       const now = Date.now();
+      await chrome.syncShellClock();
       await Promise.all([...this.runtimes.values()].map((runtime) => runtime.tick(now)
         .catch((err) => this.log(`[${runtime.id}] tick failed: ${err.stack || err}`))));
     } finally {

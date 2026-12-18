@@ -15,6 +15,39 @@ const CHROME_CANDIDATES = [
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * Chromium and Electron read the IANA zone name and then apply their own
+ * timezone database. That database can disagree with this computer's clock.
+ * Point TZ at the system zone file so the browser uses the same offset `date`
+ * uses. A TZ already set by the caller is left alone.
+ */
+function systemClockEnv() {
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  if (!String(env.TZ || '').trim() && fs.existsSync('/etc/localtime')) env.TZ = ':/etc/localtime';
+  return env;
+}
+
+function systemOffsetText() {
+  try {
+    return String(spawnSync('/bin/date', ['+%z'], { encoding: 'utf8' }).stdout || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+function processEnvText(pid) {
+  if (!pid) return '';
+  const result = spawnSync('ps', ['eww', '-p', String(pid)], { encoding: 'utf8' });
+  return String(result.stdout || '');
+}
+
+function shellFollowsSystemClock(pid, env) {
+  const wanted = String(env.TZ || '').trim();
+  if (!wanted) return true;
+  return processEnvText(pid).includes(`TZ=${wanted}`);
+}
+
 // Narrower than this, site menus collapse into icons and an agent cannot see the labels.
 const MIN_WINDOW_WIDTH = 1440;
 const MIN_WINDOW_HEIGHT = 900;
@@ -266,7 +299,7 @@ async function start({ binary, port, profileDir, entryUrl, extraArgs }) {
     ...(extraArgs || []),
     entryUrl,
   ];
-  const child = spawn(binary, args, { detached: true, stdio: 'ignore' });
+  const child = spawn(binary, args, { detached: true, stdio: 'ignore', env: systemClockEnv() });
   let spawnError = null;
   child.on('error', (err) => { spawnError = err; });
   child.unref();
@@ -404,13 +437,15 @@ async function openShell(dataDir, port) {
     await stop({ port: listenPort, profileDir: legacyDir, pid: null });
   }
   const ownPid = await ownerPid(listenPort, dir);
-  if (ownPid && await probe(listenPort) && await shellControlHealthy(dir)) {
+  const clockEnv = systemClockEnv();
+  if (ownPid && await probe(listenPort) && await shellControlHealthy(dir) && shellFollowsSystemClock(ownPid, clockEnv)) {
     shellRuntime = {
       port: listenPort,
       dir,
       controlPort: readControlPort(dir),
       pid: ownPid,
       adopted: true,
+      offset: systemOffsetText(),
     };
     return shellRuntime;
   }
@@ -426,8 +461,7 @@ async function openShell(dataDir, port) {
     }
   }
   try { fs.unlinkSync(path.join(dir, 'control.json')); } catch { /* first launch */ }
-  const env = { ...process.env };
-  delete env.ELECTRON_RUN_AS_NODE;
+  const env = clockEnv;
   const logFd = fs.openSync(path.join(dir, 'shell.log'), 'a');
   const child = spawn(await ensureElectronBinary(), [
     `--user-data-dir=${dir}`,
@@ -448,8 +482,19 @@ async function openShell(dataDir, port) {
     controlPort: readControlPort(dir),
     pid: (await ownerPid(listenPort, dir)) || child.pid,
     adopted: false,
+    offset: systemOffsetText(),
   };
   return shellRuntime;
+}
+
+/** The browser reads the system clock when it starts. Restart it if that offset later changes. */
+async function syncShellClock() {
+  if (!shellRuntime?.pid) return;
+  const offset = systemOffsetText();
+  if (!offset || !shellRuntime.offset || shellRuntime.offset === offset) return;
+  const { port, pid } = shellRuntime;
+  shellRuntime = null;
+  await retireOwnShell(port, pid);
 }
 
 async function closeShellTab(platformId) {
@@ -694,6 +739,7 @@ module.exports = {
   ensureWindowSize,
   start,
   startShell,
+  syncShellClock,
   stop,
   hostOf,
   sleep,

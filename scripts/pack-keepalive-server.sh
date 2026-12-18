@@ -15,6 +15,7 @@ trap 'rm -rf "$STAGE"' EXIT
 
 mkdir -p "${STAGE}/${NAME}/vendor" "${ROOT}/dist"
 cp keepalive-server/package.json keepalive-server/package-lock.json keepalive-server/server.js \
+  keepalive-server/system-clock.js \
   keepalive-server/shell.js keepalive-server/shell-icon.png \
   keepalive-server/服务端安装.md keepalive-server/保活维护.md keepalive-server/日常发布.md "${STAGE}/${NAME}/"
 cp -R keepalive-server/lib "${STAGE}/${NAME}/lib"

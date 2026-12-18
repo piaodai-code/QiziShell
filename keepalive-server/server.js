@@ -11,6 +11,12 @@ const { Hub } = require('./lib/hub');
 const { createApi } = require('./lib/api');
 const { installLauncher } = require('./lib/launcher');
 
+// Node's own timezone database can disagree with `date` on this computer.
+// Follow the system zone file unless the caller already set TZ.
+if (!String(process.env.TZ || '').trim() && fs.existsSync('/etc/localtime')) {
+  process.env.TZ = ':/etc/localtime';
+}
+
 const USAGE = `Usage: node server.js [--port 18990] [--host 0.0.0.0] [--data-dir ~/.qizi-keepalive] [--foreground]
 
 Keeps sandboxed Chrome sessions alive and serves their state to QiziShell.
