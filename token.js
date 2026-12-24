@@ -409,9 +409,9 @@ function renderHeat() {
   root.append(monthRow, rows);
 }
 
-async function loadHeatmap(refresh) {
+async function loadHeatmap(refresh, retry = false) {
   const gen = ++heatGen;
-  if (!refresh) heatTries = 0;
+  if (!retry) heatTries = 0;
   const slow = window.setTimeout(() => {
     if (gen !== heatGen || heat) return;
     showCountdown('heat');
@@ -435,7 +435,7 @@ async function loadHeatmap(refresh) {
   if (heat?.partial && heatTries < 2) {
     heatTries += 1;
     window.setTimeout(() => {
-      if (gen === heatGen) loadHeatmap(true);
+      if (gen === heatGen) loadHeatmap(true, true);
     }, 4000);
   }
 }
@@ -457,9 +457,9 @@ function querySpec(days, range) {
   return range ? { start: range.start, end: range.end } : { days };
 }
 
-async function load(refresh) {
+async function load(refresh, retry = false) {
   const gen = ++queryGen;
-  if (!refresh) partialTries = 0;
+  if (!retry) partialTries = 0;
   const slow = window.setTimeout(() => {
     if (gen !== queryGen || report) return;
     showCountdown('daily');
@@ -486,6 +486,7 @@ async function load(refresh) {
   }
   showStatus('');
   report = result;
+  if (refresh === true || !lastFreshAt) lastFreshAt = Date.now();
   render();
   hideCountdown('daily');
   hideCountdown('model');
@@ -493,25 +494,26 @@ async function load(refresh) {
   if (partial && partialTries < 2) {
     partialTries += 1;
     window.setTimeout(() => {
-      if (gen === queryGen) load(true);
+      if (gen === queryGen) load(true, true);
     }, 4000);
   }
 }
 
-function todayYmd() {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(new Date());
-  const pick = (type) => parts.find((part) => part.type === type)?.value || '';
-  return `${pick('year')}-${pick('month')}-${pick('day')}`;
+function systemParts(ms) {
+  return window.qiziLocalTime?.parts?.(ms) || null;
 }
 
-function ymdFromLocal(date) {
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${date.getFullYear()}-${month}-${day}`;
+function todayYmd() {
+  const parts = systemParts(Date.now());
+  if (!parts) {
+    const fallback = new Date();
+    const month = String(fallback.getMonth() + 1).padStart(2, '0');
+    const day = String(fallback.getDate()).padStart(2, '0');
+    return `${fallback.getFullYear()}-${month}-${day}`;
+  }
+  const month = String(parts.month).padStart(2, '0');
+  const day = String(parts.day).padStart(2, '0');
+  return `${parts.year}-${month}-${day}`;
 }
 
 function presetRange(days) {
@@ -530,19 +532,23 @@ function spanDays(start, end) {
 }
 
 function shiftMonth(year, month, delta) {
-  const date = new Date(year, month + delta, 1);
-  return { year: date.getFullYear(), month: date.getMonth() };
+  const date = new Date(Date.UTC(year, month + delta, 1));
+  return { year: date.getUTCFullYear(), month: date.getUTCMonth() };
 }
 
 function monthCells(year, month) {
-  const first = new Date(year, month, 1);
-  const lead = (first.getDay() + 6) % 7;
-  const start = new Date(year, month, 1 - lead);
+  const first = new Date(Date.UTC(year, month, 1));
+  const lead = (first.getUTCDay() + 6) % 7;
+  const start = Date.UTC(year, month, 1 - lead);
   const cells = [];
   for (let index = 0; index < 42; index += 1) {
-    const date = new Date(start);
-    date.setDate(start.getDate() + index);
-    cells.push(date);
+    const date = new Date(start + index * 86400000);
+    const ymd = date.toISOString().slice(0, 10);
+    cells.push({
+      ymd,
+      day: date.getUTCDate(),
+      month: date.getUTCMonth(),
+    });
   }
   return cells;
 }
@@ -563,12 +569,12 @@ function renderMonth(root, year, month) {
   grid.className = 'cal-grid';
   const today = todayYmd();
   for (const date of monthCells(year, month)) {
-    const ymd = ymdFromLocal(date);
+    const ymd = date.ymd;
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'day';
     button.dataset.date = ymd;
-    const inMonth = date.getMonth() === month;
+    const inMonth = date.month === month;
     if (!inMonth) button.classList.add('is-out');
     if (ymd > today) button.classList.add('is-future');
     if (inMonth && calStart && calEnd && ymd >= calStart && ymd <= calEnd) {
@@ -580,7 +586,7 @@ function renderMonth(root, year, month) {
     if (inMonth && ymd === calEnd) button.classList.add('is-end');
     const num = document.createElement('span');
     num.className = 'num';
-    num.textContent = String(date.getDate());
+    num.textContent = String(date.day);
     button.append(num);
     if (ymd <= today) {
       button.addEventListener('click', (event) => {
@@ -806,14 +812,27 @@ window.addEventListener('resize', () => {
   });
 });
 
+const SHOWN_COOLDOWN_MS = 15_000;
+let lastFreshAt = 0;
+let shownInFlight = true;
+
 markRanges();
 renderDailyLegend();
 renderAgents();
 window.tokenUsage.onShown(() => {
-  loadAgents();
+  if (!calPop.hidden) renderCal();
+  if (shownInFlight) return;
+  if (Date.now() - lastFreshAt < SHOWN_COOLDOWN_MS) return;
+  shownInFlight = true;
+  Promise.allSettled([loadAgents(), load(true), loadHeatmap(true)]).finally(() => {
+    shownInFlight = false;
+  });
+});
+window.tokenUsage.onUpdated?.(() => {
+  lastFreshAt = Date.now();
   load(false);
   loadHeatmap(false);
 });
-loadAgents();
-load(false);
-loadHeatmap(false);
+Promise.allSettled([loadAgents(), load(false), loadHeatmap(false)]).finally(() => {
+  shownInFlight = false;
+});

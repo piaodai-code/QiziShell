@@ -362,10 +362,18 @@ function paintSendShortcutButton() {
   host.settingsSendShortcutBtn.classList.toggle('is-capturing', host.sendShortcutCapturing);
 }
 
+function sendShortcutNoteText(value) {
+  const spec = parseSendShortcut(value);
+  const isDefaultEnter = !spec.meta && !spec.ctrl && !spec.alt && !spec.shift && spec.key === 'Enter';
+  return isDefaultEnter ? 'Shift+回车换行' : '回车换行';
+}
+
 function stopSendShortcutCapture() {
   host.sendShortcutCapturing = false;
   paintSendShortcutButton();
-  if (host.settingsSendShortcutNote) host.settingsSendShortcutNote.textContent = host.SEND_SHORTCUT_NOTE;
+  if (host.settingsSendShortcutNote) {
+    host.settingsSendShortcutNote.textContent = sendShortcutNoteText(host.draftSendShortcut);
+  }
 }
 
 function onSendShortcutCaptureKey(event) {

@@ -8,6 +8,16 @@ ipcRenderer.on('monitoring:join-style', (_event, payload) => {
   document.documentElement.style.setProperty('--tab-join-w', `${Math.round(width)}px`);
 });
 
+contextBridge.exposeInMainWorld('qiziLocalTime', {
+  parts: (ms) => {
+    try {
+      return ipcRenderer.sendSync('qizi:local-time-parts', ms);
+    } catch {
+      return null;
+    }
+  },
+});
+
 contextBridge.exposeInMainWorld('tokenUsage', {
   agents: () => ipcRenderer.invoke('token:agents'),
   query: (payload) => ipcRenderer.invoke('token:query', payload),
@@ -16,5 +26,10 @@ contextBridge.exposeInMainWorld('tokenUsage', {
     const handler = () => callback();
     ipcRenderer.on('token:shown', handler);
     return () => ipcRenderer.removeListener('token:shown', handler);
+  },
+  onUpdated: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('token:updated', handler);
+    return () => ipcRenderer.removeListener('token:updated', handler);
   },
 });

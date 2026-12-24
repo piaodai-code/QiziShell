@@ -1,25 +1,73 @@
 const { callGatewayWithRetry } = require('./automation-main');
+const { localParts } = require('./system-local-time');
 
 const DAY_LIMIT = 366;
 
-function systemTimeZone() {
+function intlOffsetSeconds(timeZone, ms) {
   try {
-    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    return zone || 'UTC';
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(ms);
+    const pick = (type) => Number(parts.find((part) => part.type === type)?.value);
+    const year = pick('year');
+    const month = pick('month');
+    const day = pick('day');
+    const hour = pick('hour') % 24;
+    const minute = pick('minute');
+    const second = pick('second');
+    if (![year, month, day, hour, minute, second].every(Number.isFinite)) return null;
+    const asUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+    return Math.round((asUtc - Math.floor(ms / 1000) * 1000) / 1000);
   } catch {
-    return 'UTC';
+    return null;
   }
 }
 
-function formatDay(time, timeZone) {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).formatToParts(time);
-  const pick = (type) => parts.find((part) => part.type === type)?.value || '';
-  return `${pick('year')}-${pick('month')}-${pick('day')}`;
+function fixedOffsetZone(offsetSeconds) {
+  if (!Number.isFinite(offsetSeconds) || offsetSeconds % 3600 !== 0) return null;
+  const hours = offsetSeconds / 3600;
+  if (hours === 0) return 'UTC';
+  if (hours < -12 || hours > 14) return null;
+  return `Etc/GMT${hours < 0 ? '+' : '-'}${Math.abs(hours)}`;
+}
+
+function systemTimeZone() {
+  let intlZone = 'UTC';
+  try {
+    intlZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    intlZone = 'UTC';
+  }
+  const now = Date.now();
+  const parts = localParts(now);
+  if (parts && Number.isFinite(parts.offsetSeconds)) {
+    const icuOffset = intlOffsetSeconds(intlZone, now);
+    if (icuOffset !== parts.offsetSeconds) {
+      const fixed = fixedOffsetZone(parts.offsetSeconds);
+      if (fixed) return fixed;
+    }
+  }
+  return intlZone;
+}
+
+function formatDay(time) {
+  const parts = localParts(time instanceof Date ? time.getTime() : Date.now());
+  if (!parts) {
+    const fallback = time instanceof Date ? time : new Date();
+    const month = String(fallback.getMonth() + 1).padStart(2, '0');
+    const day = String(fallback.getDate()).padStart(2, '0');
+    return `${fallback.getFullYear()}-${month}-${day}`;
+  }
+  const month = String(parts.month).padStart(2, '0');
+  const day = String(parts.day).padStart(2, '0');
+  return `${parts.year}-${month}-${day}`;
 }
 
 function shiftDay(ymd, delta) {
@@ -39,7 +87,7 @@ function shiftMonths(ymd, delta) {
 
 function rangeEndingToday(days, timeZone) {
   const count = Math.max(1, Math.min(DAY_LIMIT, Math.floor(Number(days) || 1)));
-  const end = formatDay(new Date(), timeZone);
+  const end = formatDay(new Date());
   return { start: shiftDay(end, -(count - 1)), end, days: count };
 }
 
@@ -232,7 +280,7 @@ function mergeHeat(parts, start, end) {
 }
 
 function halfYearRange(timeZone) {
-  const end = formatDay(new Date(), timeZone);
+  const end = formatDay(new Date());
   return { start: shiftMonths(end, -6), end };
 }
 
@@ -496,6 +544,18 @@ function createTokenFeature({
     sideContents.send('token:shown');
   }
 
+  function notifyUpdated() {
+    if (!sideContents || sideContents.isDestroyed()) return;
+    sideContents.send('token:updated');
+  }
+
+  const notifyAttached = new WeakSet();
+  function notifyWhenFlightLands(promise) {
+    if (!promise || notifyAttached.has(promise)) return;
+    notifyAttached.add(promise);
+    promise.then(() => notifyUpdated()).catch(() => {});
+  }
+
   function usageRefreshRace(err) {
     return String(err?.message || '').includes('Usage refresh ended before the requested session was refreshed');
   }
@@ -561,12 +621,17 @@ function createTokenFeature({
 
   function refreshInBackground(scope, fetchStart, fetchEnd, timeZone, storeKey) {
     const flightKey = `${storeKey}|${fetchStart}|${fetchEnd}`;
-    if (inflightRequests.has(flightKey)) return;
+    const existing = inflightRequests.get(flightKey);
+    if (existing) {
+      notifyWhenFlightLands(existing);
+      return;
+    }
     const promise = fetchOverview(scope, fetchStart, fetchEnd, timeZone).then((snapshot) => {
       rememberSnapshot(storeKey, snapshot);
       return snapshot;
     });
     inflightRequests.set(flightKey, promise);
+    notifyWhenFlightLands(promise);
     promise.finally(() => {
       if (inflightRequests.get(flightKey) === promise) inflightRequests.delete(flightKey);
     }).catch(() => {});
@@ -588,7 +653,10 @@ function createTokenFeature({
     const covers = Boolean(cached && cached.start <= needStart && cached.end >= needEnd);
     const age = cached ? Date.now() - cached.fetchedAt : Infinity;
     const forceRefresh = options?.forceRefresh === true;
+    const flightKey = `${storeKey}|${fetchStart}|${fetchEnd}`;
     if (!forceRefresh && covers && age < SNAPSHOT_SOFT_TTL_MS) {
+      const existing = inflightRequests.get(flightKey);
+      if (existing) notifyWhenFlightLands(existing);
       rememberSnapshot(storeKey, cached);
       return Promise.resolve(cached);
     }
@@ -597,7 +665,6 @@ function createTokenFeature({
       rememberSnapshot(storeKey, cached);
       return Promise.resolve(cached);
     }
-    const flightKey = `${storeKey}|${fetchStart}|${fetchEnd}`;
     const existing = inflightRequests.get(flightKey);
     if (existing) return existing;
     const promise = fetchOverview(scope, fetchStart, fetchEnd, timeZone).then((snapshot) => {
@@ -673,6 +740,7 @@ function createTokenFeature({
 
 module.exports = {
   createTokenFeature,
+  systemTimeZone,
   rangeEndingToday,
   presentDaily,
   presentHeat,

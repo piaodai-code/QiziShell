@@ -100,7 +100,6 @@ let autoHandoffThreshold = 85;
 let sendShortcut = 'Enter';
 let draftSendShortcut = 'Enter';
 let sendShortcutCapturing = false;
-const SEND_SHORTCUT_NOTE = '默认：回车=发送；改变后，回车=换行';
 const soundedRunIds = new Map();
 const soundedTextKeys = new Map();
 const forwardModal = document.getElementById('forward-modal');
@@ -714,7 +713,6 @@ const stage25Host = {
   set draftSendShortcut(value) { draftSendShortcut = value; },
   get sendShortcutCapturing() { return sendShortcutCapturing; },
   set sendShortcutCapturing(value) { sendShortcutCapturing = value; },
-  get SEND_SHORTCUT_NOTE() { return SEND_SHORTCUT_NOTE; },
   get soundedRunIds() { return soundedRunIds; },
   get soundedTextKeys() { return soundedTextKeys; },
   get forwardModal() { return forwardModal; },

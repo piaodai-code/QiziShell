@@ -1139,6 +1139,7 @@ const {
 });
 
 function restartGatewayAfterSettings() {
+  tokenFeature.clearCache();
   stopGateway();
   try {
     ensureGateway();
@@ -5259,6 +5260,13 @@ function applyMonitoringJoin() {
   view.webContents.send('monitoring:join-style', { x, width });
 }
 
+function notifyMonitoringTabShown(kind, existedBefore) {
+  if (kind !== 'token' || !existedBefore) return;
+  const view = maintainerSideViews.token;
+  if (!view?.webContents || view.webContents.isDestroyed() || view.webContents.isLoading()) return;
+  tokenFeature.shown();
+}
+
 function selectMonitoringTab(kind) {
   const next = MONITORING_TABS.includes(kind) ? kind : 'keepalive';
   if (!maintainingWindow || maintainingWindow.isDestroyed()) {
@@ -5266,8 +5274,10 @@ function selectMonitoringTab(kind) {
     openMaintainingWindow();
     return { ok: true, tab: next };
   }
+  const existedBefore = Boolean(maintainerSideViews[next]);
   monitoringTab = next;
   layoutMonitoring();
+  notifyMonitoringTabShown(next, existedBefore);
   pushMaintaining('monitoring:tab', { tab: next });
   presentWindow(maintainingWindow, { dock: true });
   saveMaintainingWindowState();
@@ -5374,7 +5384,9 @@ function bindInAppLinkPolicy(webContents) {
 
 function openMaintainingWindow() {
   if (maintainingWindow && !maintainingWindow.isDestroyed()) {
+    const existedBefore = Boolean(maintainerSideViews[monitoringTab]);
     presentWindow(maintainingWindow, { dock: true });
+    notifyMonitoringTabShown(monitoringTab, existedBefore);
     return;
   }
   const state = loadMaintainingWindowState();
@@ -5418,8 +5430,13 @@ function openMaintainingWindow() {
     }
   });
   maintainingWindow.on('show', () => {
+    const existedBefore = Boolean(maintainerSideViews[monitoringTab]);
     syncDockVisibility();
     layoutMonitoring();
+    notifyMonitoringTabShown(monitoringTab, existedBefore);
+  });
+  maintainingWindow.on('focus', () => {
+    notifyMonitoringTabShown(monitoringTab, Boolean(maintainerSideViews[monitoringTab]));
   });
   maintainingWindow.once('ready-to-show', () => {
     presentWindow(maintainingWindow, { dock: true });
